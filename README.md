@@ -81,8 +81,17 @@ make distclean
 
 4.Загрузка конфигурации для Antminer S9:
 
+Файлы таргета лежат в каталоге `openwrt/` этого репозитория. Склонируйте его рядом с исходниками OpenWRT и скопируйте файлы поверх с сохранением прав (`cp -a` сохраняет исполняемый бит у скриптов):
+
 ```
-wget -O archive.tar.xz https://github.com/alexsys87/Antminer_S9_OpenWRT/raw/refs/heads/main/openwrt.tar.xz && tar -xJf archive.tar.xz --overwrite && rm archive.tar.xz
+git clone https://github.com/alexsys87/Antminer_S9_OpenWRT.git ../Antminer_S9_OpenWRT
+cp -a ../Antminer_S9_OpenWRT/openwrt/. .
+```
+
+Если репозиторий уже склонирован, обновите его перед копированием:
+
+```
+git -C ../Antminer_S9_OpenWRT pull
 ```
 
 5.Конфигурация сборки:

@@ -1,0 +1,165 @@
+#!/bin/ash
+
+# NAND installation script for OpenWrt
+# Flashes system from SD card to internal NAND memory
+# Use with extreme caution - can brick your device if used incorrectly
+
+echo "=== NAND Installation Script ==="
+echo "Starting installation process..."
+
+# Check if running as root
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: This script must be run as root!"
+    exit 1
+fi
+
+# Create mount point for SD card
+echo "Creating SD card mount point..."
+if ! mkdir -p /mnt/sdcard; then
+    echo "ERROR: Failed to create /mnt/sdcard directory"
+    exit 1
+fi
+
+# Mount SD card
+echo "Mounting SD card..."
+if ! mount -t vfat -o rw,utf8,umask=000 /dev/mmcblk0p1 /mnt/sdcard 2>/dev/null; then
+    echo "ERROR: Failed to mount SD card"
+    echo "Check if:"
+    echo "1. SD card is inserted"
+    echo "2. Device /dev/mmcblk0p1 exists"
+    echo "3. SD card is formatted as FAT32"
+    exit 1
+fi
+echo "SD card mounted successfully"
+
+# Check for required files
+echo "Checking for required firmware files..."
+for file in boot.bin u-boot.img uboot_env.bin system.bit.gz fit.itb; do
+    if [ ! -f "/mnt/sdcard/$file" ]; then
+        echo "ERROR: Required file '$file' not found on SD card"
+        umount /mnt/sdcard 2>/dev/null
+        exit 1
+    fi
+done
+echo "All required files found"
+
+# Flash bootloader and kernel images
+echo "Flashing bootloader components..."
+if ! mtd write /mnt/sdcard/boot.bin boot 2>/dev/null; then
+    echo "ERROR: Failed to write boot.bin"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! mtd write /mnt/sdcard/uboot.bin uboot 2>/dev/null; then
+    echo "ERROR: Failed to write uboot.bin"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! mtd write /mnt/sdcard/uboot_env.bin uboot_env 2>/dev/null; then
+    echo "ERROR: Failed to write uboot_env.bin"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! mtd write /mnt/sdcard/system.bit.gz fpga 2>/dev/null; then
+    echo "ERROR: Failed to write system.bit.gz"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! mtd write /mnt/sdcard/fit.itb kernel 2>/dev/null; then
+    echo "ERROR: Failed to write fit.itb"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+echo "Bootloader and kernel flashed successfully"
+
+# Prepare UBI filesystem on NAND
+echo "Preparing UBI filesystem on /dev/mtd5..."
+if ! ubiformat /dev/mtd5 -y 2>/dev/null; then
+    echo "ERROR: Failed to format /dev/mtd5"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! ubiattach /dev/ubi_ctrl -m 5 2>/dev/null; then
+    echo "ERROR: Failed to attach UBI device"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+sleep 1  # Wait for UBI initialization
+
+if ! ubimkvol /dev/ubi0 -N rootfs -m 2>/dev/null; then
+    echo "ERROR: Failed to create rootfs volume"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+# Mount UBI filesystem
+echo "Mounting UBI filesystem..."
+if ! mount -t ubifs ubi0:rootfs /mnt 2>/dev/null; then
+    echo "ERROR: Failed to mount UBI filesystem"
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+# Copy current root filesystem to NAND
+echo "Copying root filesystem to NAND..."
+if ! mkdir -p /tmp/introot /tmp/extroot; then
+    echo "ERROR: Failed to create temporary directories"
+    umount /mnt
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! mount --bind / /tmp/introot 2>/dev/null; then
+    echo "ERROR: Failed to bind mount root"
+    umount /mnt
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+if ! mount /mnt /tmp/extroot 2>/dev/null; then
+    echo "ERROR: Failed to mount target filesystem"
+    umount /tmp/introot
+    umount /mnt
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+echo "Copying files (this may take several minutes)..."
+if ! tar -C /tmp/introot -cvf - . | tar -C /tmp/extroot -xf - 2>/dev/null; then
+    echo "ERROR: Failed to copy filesystem"
+    umount /tmp/extroot
+    umount /tmp/introot
+    umount /mnt
+    umount /mnt/sdcard 2>/dev/null
+    exit 1
+fi
+
+# Cleanup
+echo "Cleaning up..."
+umount /tmp/extroot 2>/dev/null
+umount /tmp/introot 2>/dev/null
+umount /mnt 2>/dev/null
+umount /mnt/sdcard 2>/dev/null
+
+# Clean up mount points
+rmdir /tmp/introot /tmp/extroot 2>/dev/null
+rmdir /mnt/sdcard 2>/dev/null
+
+echo ""
+echo "=============================================="
+echo "Installation completed successfully!"
+echo ""
+echo "Next steps:"
+echo "1. Power off the device"
+echo "2. Remove the SD card"
+echo "3. Configure the device to boot from NAND (if needed)"
+echo "4. Power on the device"
+echo ""
+echo "WARNING: Ensure SD card is removed before booting!"
+echo "=============================================="
