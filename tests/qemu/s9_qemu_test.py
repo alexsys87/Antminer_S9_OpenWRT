@@ -101,6 +101,8 @@ def _rootfs(out):
         return "SquashFS is not mounted on /rom"
     if not re.search(r"overlayfs:/overlay on / type overlay", out):
         return "the overlay is not mounted on /"
+    if re.search(r"on /overlay type tmpfs", out):
+        return "the overlay is in RAM (tmpfs): settings are lost on reboot"
     return None
 
 
@@ -172,6 +174,9 @@ KERNEL_ANOMALIES = [
     "no interrupt-affinity property",    # PMU node without interrupt-affinity
     "Failed to change cpu frequency",    # CPU clock outside the operating points
     "failed to set clock rate",
+    "unable to create loop device",      # SD card read-only: no overlay on it
+    "no usable overlay filesystem",
+    "Could not attach to PHY",           # wrong PHY address in the DTS
 ]
 
 
@@ -489,6 +494,11 @@ def main():
         if hangs:
             pause, _, after = max(hangs)
             error = f"console silent for {pause:.0f} s before '{ANSI_ESCAPE.sub('', after)[:60]}'"
+        # Shell errors of the boot scripts (board_detect runs board.d in $(...))
+        script_errors = re.findall(r"^\S*/(?:bin|sbin|etc)/\S+: line \d+: .*$", con.text(), re.M)
+        if ok:
+            results.append(("boot scripts without errors", not script_errors,
+                            "; ".join(script_errors[:3]) or None))
         if ok:
             results.append((f"no console pauses of {CONSOLE_PAUSE_MAX:.0f} s or more", error is None, error))
         if ok:

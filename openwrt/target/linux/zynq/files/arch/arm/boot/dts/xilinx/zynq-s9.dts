@@ -263,8 +263,18 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			phy-mode = "rgmii-id";
+			phy-handle = <&ethernet_phy>;
 			xlnx,ptp-enet-clock = <111111115>;
 			status = "okay";
+
+			/*
+			 * The PHY is at MDIO address 1 (ID 0x03625e62). Without
+			 * this node macb scans the whole MDIO bus, which holds
+			 * up the boot for about 40 seconds.
+			 */
+			ethernet_phy: ethernet-phy@1 {
+				reg = <1>;
+			};
 		};
 
 		gem1: ethernet@e000c000 {
@@ -391,6 +401,7 @@
 			xlnx,has-cd = <1>;
 			xlnx,has-power = <0>;
 			xlnx,has-wp = <0>;
+			disable-wp;		/* no write-protect switch: the card is writable */
 			status = "okay";
 		};
 
