@@ -4,7 +4,8 @@
 #
 # Antminer S9: U-Boot keeps its environment where it booted from (see
 # env_get_location() of U-Boot for Zynq):
-#   SD card - uboot.env on the FAT partition, mounted on /boot (-> /tmp/boot)
+#   SD card - uboot.env on the FAT partition, mounted on /tmp/boot (the
+#             image build deletes /boot; uci-defaults links /boot to it)
 #   NAND    - the "env" partition: 128 KiB within 512 KiB of 128 KiB blocks
 
 preinit_fw_env_config() {
@@ -20,7 +21,7 @@ preinit_fw_env_config() {
 			mkdir -p /tmp/boot
 			mount -t vfat -o rw,noatime /dev/mmcblk0p1 /tmp/boot && \
 				[ -f /tmp/boot/uboot.env ] && \
-				echo "/boot/uboot.env 0x0 0x20000" > /tmp/fw_env.config
+				echo "/tmp/boot/uboot.env 0x0 0x20000" > /tmp/fw_env.config
 		fi
 		;;
 	esac

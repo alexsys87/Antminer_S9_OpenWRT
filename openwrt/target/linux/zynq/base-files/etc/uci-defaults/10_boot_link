@@ -1,0 +1,5 @@
+#!/bin/sh
+# /boot shows the FAT partition of the SD card, which preinit mounts on
+# /tmp/boot (the image build deletes /boot from the root file system).
+[ -e /boot ] || [ -L /boot ] || ln -s /tmp/boot /boot
+exit 0
