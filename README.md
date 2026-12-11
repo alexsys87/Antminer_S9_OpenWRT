@@ -127,14 +127,53 @@ git tag v24.10.5-1
 git push origin v24.10.5-1
 ```
 
-Сборка занимает около 2 часов.
+Сборка занимает около 45 минут.
+
+Загрузка
+
+Загрузчик — U-Boot 2026.10 с патчами платы из [alpine_linux_manual](https://github.com/alexsys87/alpine_linux_manual): SPL `BOOT.BIN` и `u-boot.img` (в репозитории они лежат в `openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/`). U-Boot ищет на FAT-разделе карты `boot.scr` (distro boot), тот загружает битстрим `system.bit` и ядро `fit.itb`. На FAT-разделе образа лежат:
+
+| Файл | Назначение |
+|---|---|
+| `BOOT.BIN`, `u-boot.img` | загрузчик (SPL и U-Boot) |
+| `boot.scr` | скрипт загрузки с SD-карты |
+| `fit.itb` | ядро и DTB |
+| `system.bit` | битстрим PL |
+| `boot-nand.scr`, `fpga.img` | скрипт загрузки и битстрим для NAND (их записывает `nand_install`) |
+
+Пересобрать загрузчик (например, после изменений в alpine_linux_manual) можно в каталоге, где лежит клон этого репозитория `Antminer_S9_OpenWRT`:
+
+```
+git clone https://github.com/alexsys87/alpine_linux_manual.git
+WORKDIR=$PWD/uboot-build sh alpine_linux_manual/scripts/build-uboot-antminer-s9.sh
+cp uboot-build/out/BOOT.BIN Antminer_S9_OpenWRT/openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/Antminer_s9-BOOT.BIN
+cp uboot-build/out/u-boot.img Antminer_S9_OpenWRT/openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/Antminer_s9-u-boot.img
+```
+
+Зависимости и подробности — в начале скрипта `build-uboot-antminer-s9.sh`.
 
 Установка в nand
 
-Выполнете в консоле Antminer S9
+Загрузитесь с SD-карты и выполните в консоли Antminer S9:
 
 ```
 nand_install
 ```
+
+Скрипт показывает, что куда запишет, и ждёт `yes`. Затем он записывает в NAND загрузчик, `boot-nand.scr`, битстрим и ядро, проверяет каждую запись чтением и копирует работающую систему в UBIFS. После этого поставьте перемычку загрузки на NAND и выньте карту: если карта вставлена, загрузка идёт с неё. `nand_install --no-rootfs` обновляет только загрузчик и ядро, не трогая систему в NAND.
+
+Разметка NAND (её задают U-Boot, `zynq-s9.dts` и `nand_install`):
+
+| Раздел | Смещение | Размер | Содержимое |
+|---|---|---|---|
+| `boot` | `0x0` | 1 МиБ | `BOOT.BIN` |
+| `u-boot` | `0x100000` | 2 МиБ | `u-boot.img` |
+| `env` | `0x300000` | 512 КиБ | окружение U-Boot |
+| `script` | `0x380000` | 512 КиБ | `boot-nand.scr` |
+| `fpga` | `0x400000` | 2,5 МиБ | `fpga.img` |
+| `kernel` | `0x680000` | 16 МиБ | `fit.itb` |
+| `rootfs` | `0x1680000` | ~233,5 МиБ | UBI, том `rootfs` (UBIFS) |
+
+Эта разметка отличается от прежней. Плату, на которую OpenWRT уже ставили в NAND старыми файлами, нужно переустановить: загрузитесь с карты с новым образом и снова выполните `nand_install`.
 
 

@@ -26,6 +26,36 @@ define Build/zynq-sdcard
 	rm -f $@.boot
 endef
 
+# Antminer S9: SPL BOOT.BIN + u-boot.img (mainline U-Boot with the board
+# patches of alpine_linux_manual); distro boot runs boot.scr from the FAT
+# partition. boot-nand.scr and fpga.img are for nand_install (NAND boot).
+define Build/antminer-s9-sdcard
+	rm -rf $@.files $@.boot
+	mkdir -p $@.files
+	mkimage -A arm -O linux -T script -C none -n boot \
+		-d antminer_s9-boot.cmd $@.files/boot.scr
+	mkimage -A arm -O linux -T script -C none -n boot-nand \
+		-d antminer_s9-boot-nand.cmd $@.files/boot-nand.scr
+	# U-Boot of the S9 has no unzip: the bitstream goes on the card unpacked
+	gzip -dc $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz > $@.files/system.bit
+	mkimage -A arm -T firmware -C none -n bitstream \
+		-d $@.files/system.bit $@.files/fpga.img
+	mkfs.fat $@.boot -C $(FAT32_BLOCKS)
+	mcopy -i $@.boot $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-BOOT.BIN ::BOOT.BIN
+	mcopy -i $@.boot $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-u-boot.img ::u-boot.img
+	mcopy -i $@.boot $(IMAGE_KERNEL) ::fit.itb
+	mcopy -i $@.boot $@.files/boot.scr ::boot.scr
+	mcopy -i $@.boot $@.files/boot-nand.scr ::boot-nand.scr
+	mcopy -i $@.boot $@.files/system.bit ::system.bit
+	mcopy -i $@.boot $@.files/fpga.img ::fpga.img
+	./gen_zynq_sdcard_img.sh $@ \
+		$@.boot \
+		$(IMAGE_ROOTFS) \
+		$(CONFIG_TARGET_KERNEL_PARTSIZE) \
+		$(CONFIG_TARGET_ROOTFS_PARTSIZE)
+	rm -rf $@.files $@.boot
+endef
+
 #################################################
 # Default and templates
 #################################################
@@ -80,11 +110,12 @@ endef
 TARGET_DEVICES += xlnx_zynq-zc702
 
 define Device/Antminer_s9
-
   $(call Device/FitImageGzip)
   DEVICE_VENDOR := Antminer
   DEVICE_MODEL := S9 (C45)
   DEVICE_DTS := zynq-s9
+  DEVICE_PACKAGES := nand-utils kmod-fs-vfat
+  IMAGE/sdcard.img.gz := antminer-s9-sdcard | gzip
 endef
 TARGET_DEVICES += Antminer_s9
 
