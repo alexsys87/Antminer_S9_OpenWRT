@@ -36,18 +36,24 @@ define Build/antminer-s9-sdcard
 		-d antminer_s9-boot.cmd $@.files/boot.scr
 	mkimage -A arm -O linux -T script -C none -n boot-nand \
 		-d antminer_s9-boot-nand.cmd $@.files/boot-nand.scr
-	# U-Boot of the S9 has no unzip: the bitstream goes on the card unpacked
-	gzip -dc $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz > $@.files/system.bit
-	mkimage -A arm -T firmware -C none -n bitstream \
-		-d $@.files/system.bit $@.files/fpga.img
+	# The bitstream is optional: without $(DEVICE_NAME)-system.bit.gz the card
+	# gets no system.bit/fpga.img and the PL stays unconfigured (as in alpine).
+	# U-Boot of the S9 has no unzip: the bitstream goes on the card unpacked.
+	# fpga.img (NAND, fpga loadmk) wraps the raw .bin data, not the .bit file.
+	if [ -f $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz ]; then \
+		gzip -dc $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz > $@.files/system.bit && \
+		./bit2bin.py $@.files/system.bit $@.files/system.bin && \
+		mkimage -A arm -T firmware -C none -n bitstream \
+			-d $@.files/system.bin $@.files/fpga.img; \
+	fi
 	mkfs.fat $@.boot -C $(FAT32_BLOCKS)
 	mcopy -i $@.boot $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-BOOT.BIN ::BOOT.BIN
 	mcopy -i $@.boot $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-u-boot.img ::u-boot.img
 	mcopy -i $@.boot $(IMAGE_KERNEL) ::fit.itb
 	mcopy -i $@.boot $@.files/boot.scr ::boot.scr
 	mcopy -i $@.boot $@.files/boot-nand.scr ::boot-nand.scr
-	mcopy -i $@.boot $@.files/system.bit ::system.bit
-	mcopy -i $@.boot $@.files/fpga.img ::fpga.img
+	[ ! -f $@.files/system.bit ] || mcopy -i $@.boot $@.files/system.bit ::system.bit
+	[ ! -f $@.files/fpga.img ] || mcopy -i $@.boot $@.files/fpga.img ::fpga.img
 	./gen_zynq_sdcard_img.sh $@ \
 		$@.boot \
 		$(IMAGE_ROOTFS) \

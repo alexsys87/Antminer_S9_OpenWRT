@@ -303,6 +303,26 @@ def first_partition_offset(path):
     return start * 512
 
 
+def check_fpga_image(path):
+    """fpga.img must suit "fpga loadmk" of boot-nand.scr: a legacy U-Boot
+    image whose data is the raw bitstream (dummy words, then the sync word
+    0xaa995566), not the .bit file, and that fits the fpga partition."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 64 or struct.unpack_from(">I", data, 0)[0] != 0x27051956:
+        return "not a legacy U-Boot image"
+    size = struct.unpack_from(">I", data, 12)[0]
+    if 64 + size != len(data):
+        return f"image size {size} does not match the file"
+    payload = data[64:64 + size]
+    if payload[:4] != b"\xff\xff\xff\xff" or b"\xaa\x99\x55\x66" not in payload[:256]:
+        return "data is not a raw bitstream (.bin); fpga loadmk would reject it"
+    fpga_size = next(sz for name, _, sz in NAND_LAYOUT if name == "fpga")
+    if len(data) > fpga_size:
+        return f"{len(data)} bytes do not fit the fpga partition (0x{fpga_size:x})"
+    return None
+
+
 def mcopy(image, offset, name, dst):
     subprocess.run(["mcopy", "-n", "-i", f"{image}@@{offset}", f"::{name}", dst], check=True)
 
@@ -502,6 +522,17 @@ def main():
     qemu_log = open(os.path.join(work, "qemu.log"), "w")
     qemu = subprocess.Popen(cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
     results = []
+    fpga_img = os.path.join(work, "fpga.img")
+    try:
+        mcopy(card, offset, "fpga.img", fpga_img)
+    except subprocess.CalledProcessError:
+        fpga_img = None
+    if fpga_img is None:
+        log("SKIP: fpga.img for NAND (no bitstream on the card)")
+    else:
+        error = check_fpga_image(fpga_img)
+        results.append(("fpga.img for fpga loadmk", error is None, error))
+        log(f"{'PASS' if error is None else 'FAIL'}: fpga.img for fpga loadmk" + (f" ({error})" if error else ""))
     error = check_nand_layout(dtb)
     results.append(("NAND layout in the DTB", error is None, error))
     log(f"{'PASS' if error is None else 'FAIL'}: NAND layout in the DTB" + (f" ({error})" if error else ""))
