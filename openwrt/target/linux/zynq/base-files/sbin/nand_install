@@ -75,7 +75,7 @@ WORK=$(mktemp -d) || die "mktemp failed"
 BOOT_DIR=$WORK/boot
 UBI_DEV=
 cleanup() {
-    for m in "$WORK/root" "$WORK/nand" "$BOOT_DIR"; do
+    for m in "$WORK/root" "$WORK/nand" "$WORK/boot"; do
         awk -v m="$m" '$2 == m { f = 1 } END { exit !f }' /proc/mounts && umount "$m"
     done
     [ -n "$UBI_DEV" ] && ubidetach -p "/dev/$(dev_of rootfs)" >/dev/null 2>&1
@@ -84,8 +84,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # --- boot files from the FAT partition of the SD card
-mkdir -p "$BOOT_DIR"
-mount -t vfat -o ro "$BOOT_DEV" "$BOOT_DIR" || die "cannot mount $BOOT_DEV (the FAT partition of the SD card)"
+# preinit (05_fw_env_config) already mounts it on /tmp/boot for fw_env: use
+# that mount point; a second vfat mount of the same device fails with EBUSY.
+MOUNTED=$(awk -v d="$BOOT_DEV" '$1 == d { print $2; exit }' /proc/mounts)
+if [ -n "$MOUNTED" ]; then
+    BOOT_DIR=$MOUNTED
+else
+    mkdir -p "$BOOT_DIR"
+    mount -t vfat -o ro "$BOOT_DEV" "$BOOT_DIR" || die "cannot mount $BOOT_DEV (the FAT partition of the SD card)"
+fi
 for f in BOOT.BIN u-boot.img boot-nand.scr fit.itb; do
     [ -f "$BOOT_DIR/$f" ] || die "missing $f on the SD card (an image with the old boot files?)"
 done
