@@ -1,0 +1,29 @@
+# U-Boot environment for fw_printenv/fw_setenv, set up before board_detect
+# (board.d/05_fw_defaults runs fw_loadenv while the root is still the bare
+# SquashFS). /etc/fw_env.config is a link to /tmp/fw_env.config.
+#
+# Antminer S9: U-Boot keeps its environment where it booted from (see
+# env_get_location() of U-Boot for Zynq):
+#   SD card - uboot.env on the FAT partition, mounted on /boot (-> /tmp/boot)
+#   NAND    - the "env" partition: 128 KiB within 512 KiB of 128 KiB blocks
+
+preinit_fw_env_config() {
+	local idx
+
+	case "$(board_name)" in
+	bitmain,antminer-s9)
+		if grep -q 'ubi\.mtd=' /proc/cmdline; then
+			idx="$(find_mtd_index env)"
+			[ -n "$idx" ] && \
+				echo "/dev/mtd$idx 0x0 0x20000 0x20000 4" > /tmp/fw_env.config
+		elif [ -b /dev/mmcblk0p1 ]; then
+			mkdir -p /tmp/boot
+			mount -t vfat -o rw,noatime /dev/mmcblk0p1 /tmp/boot && \
+				[ -f /tmp/boot/uboot.env ] && \
+				echo "/boot/uboot.env 0x0 0x20000" > /tmp/fw_env.config
+		fi
+		;;
+	esac
+}
+
+boot_hook_add preinit_main preinit_fw_env_config

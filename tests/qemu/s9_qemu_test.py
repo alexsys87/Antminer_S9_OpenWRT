@@ -151,6 +151,19 @@ def _uio(out):
     return None
 
 
+@check("U-Boot environment (fw_printenv)", "fw_printenv ethaddr 2>&1; ls /boot/")
+def _fw_env(out):
+    # SD boot: the environment is uboot.env on the FAT partition (/boot),
+    # where boot.scr saved the MAC address on the first boot.
+    if "Cannot parse config file" in out or "Failed to find NVMEM" in out:
+        return "no /etc/fw_env.config"
+    if not re.search(r"^ethaddr=([0-9a-f]{2}:){5}[0-9a-f]{2}$", out, re.M):
+        return "fw_printenv shows no ethaddr"
+    if "boot.scr" not in out:
+        return "the FAT partition is not mounted on /boot"
+    return None
+
+
 @check("Ethernet", "ip link show eth0")
 def _eth(out):
     if "eth0:" not in out:
@@ -518,6 +531,7 @@ def main():
             error = f"console silent for {pause:.0f} s before '{ANSI_ESCAPE.sub('', after)[:60]}'"
         # Shell errors of the boot scripts (board_detect runs board.d in $(...))
         script_errors = re.findall(r"^\S*/(?:bin|sbin|etc)/\S+: line \d+: .*$", con.text(), re.M)
+        script_errors += re.findall(r"^Cannot parse config file .*$|^Failed to find NVMEM device$", con.text(), re.M)
         if ok:
             results.append(("boot scripts without errors", not script_errors,
                             "; ".join(script_errors[:3]) or None))

@@ -141,6 +141,10 @@ git push origin v24.10.5-1
 | `system.bit` | битстрим PL |
 | `boot-nand.scr`, `fpga.img` | скрипт загрузки и битстрим для NAND (их записывает `nand_install`) |
 
+| `uboot.env` | окружение U-Boot (появляется при первой загрузке, в нём сохранён MAC-адрес) |
+
+При загрузке с SD-карты OpenWRT монтирует этот FAT-раздел в `/boot`, а `fw_printenv`/`fw_setenv` работают с `/boot/uboot.env`. При загрузке из NAND они работают с разделом NAND `env`.
+
 Пересобрать загрузчик (например, после изменений в alpine_linux_manual) можно в каталоге, где лежит клон этого репозитория `Antminer_S9_OpenWRT`:
 
 ```
