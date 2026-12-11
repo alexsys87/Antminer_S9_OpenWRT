@@ -425,7 +425,12 @@
 				compatible = "xlnx,ps7-clkc";
 				reg = <0x100 0x100>;
 				#clock-cells = <1>;
-				fclk-enable = <0x2>;
+				/*
+				 * Keep FCLK0..3 running: they clock the PL design,
+				 * which no Linux driver claims, and "clk: Disabling
+				 * unused clocks" would stop the bitstream otherwise.
+				 */
+				fclk-enable = <0xf>;
 				ps-clk-frequency = <33333333>;
 				clock-output-names = "armpll", "ddrpll", "iopll",
 						     "cpu_6or4x", "cpu_3or2x", "cpu_2x",

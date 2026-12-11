@@ -129,6 +129,28 @@ def _mtd(out):
     return None
 
 
+@check("PL clocks FCLK0..3 on",
+       "mount -t debugfs none /sys/kernel/debug 2>/dev/null; grep fclk /sys/kernel/debug/clk/clk_summary")
+def _fclk(out):
+    # name, enable count, prepare count, ...: a clock that is not enabled
+    # was switched off by "clk: Disabling unused clocks" and the PL stops.
+    counts = {f[0]: f[1] for f in (line.split() for line in out.splitlines())
+              if len(f) > 2 and re.fullmatch(r"fclk\d", f[0])}
+    if not counts:
+        return SKIP + "no clk_summary in debugfs"
+    off = [name for name in ("fclk0", "fclk1", "fclk2", "fclk3") if counts.get(name, "0") == "0"]
+    if off:
+        return f"switched off: {', '.join(off)}"
+    return None
+
+
+@check("PL UIO devices", "ls /sys/class/uio; cat /sys/class/uio/uio*/name")
+def _uio(out):
+    if "uio0" not in out:
+        return "no UIO devices for the generic-uio nodes"
+    return None
+
+
 @check("Ethernet", "ip link show eth0")
 def _eth(out):
     if "eth0:" not in out:
