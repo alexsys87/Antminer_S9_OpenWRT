@@ -130,6 +130,9 @@ jobs:
 
       - name: Check the machine
         run: |
+          # Runtime libraries: on a cache hit the build step (and its apt) is skipped
+          sudo apt-get update
+          sudo apt-get install -y libfdt1 libslirp0 libpixman-1-0 libgcrypt20 libglib2.0-0t64
           qemu-install/bin/qemu-system-aarch64 --version
           qemu-install/bin/qemu-system-aarch64 -machine help | grep -q '^arm-generic-fdt-7series '
           tar -czf xilinx-qemu.tar.gz qemu-install
@@ -150,7 +153,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y mtools libfdt1 libslirp0 libpixman-1-0 libgcrypt20
+          sudo apt-get install -y mtools libfdt1 libslirp0 libpixman-1-0 libgcrypt20 libglib2.0-0t64
 
       - uses: actions/download-artifact@v4
         with:
