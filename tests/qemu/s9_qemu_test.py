@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Boot the Antminer S9 OpenWrt SD card image in QEMU and check the system.
+
+The image is started the way QemuLauncher (https://github.com/alexsys87/QemuLauncher)
+starts a Zynq-7000 card "through U-Boot", on AMD/Xilinx's QEMU
+(https://github.com/Xilinx/qemu, machine arm-generic-fdt-7series, built from
+the board's device tree):
+
+- QEMU does not run the SPL (BOOT.BIN sets up the DDR controller QEMU does not
+  model), so U-Boot proper is taken from u-boot.img (the data after the 64-byte
+  legacy header) and started in the SPL's place at its entry point;
+- the boot mode pins say SD card (-boot mode=5) and the SLCR registers are
+  written as the FSBL/SPL leaves them;
+- CPU1 is parked in a WFI loop until Linux releases it;
+- the board is built from the DTB inside fit.itb (the kernel's own DTB).
+
+From there U-Boot runs boot.scr from the FAT partition, which loads fit.itb,
+and OpenWrt boots from the SquashFS partition. The test then logs in on the
+serial console (ttyPS0 = UART1) and runs the checks listed in CHECKS.
+
+The PL (FPGA) is not emulated: loading system.bit fails in QEMU and boot.scr
+goes on without it, as it does on a board without a bitstream.
+
+Usage:
+  s9_qemu_test.py --qemu PATH/qemu-system-aarch64 --image openwrt-...-sdcard.img.gz \
+      [--workdir DIR] [--timeout SECONDS]
+Needs mtools (mcopy). Exit status 0 when every check passed.
+"""
+
+import argparse
+import os
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+# SLCR registers as the FSBL leaves them (the values QemuLauncher and PetaLinux use).
+FSBL_REGISTER_WRITES = [
+    (0xF8000008, 0xDF0D),      # SLCR_UNLOCK
+    (0xF8000140, 0x500801),    # GEM0_RCLK/clock control
+    (0xF800012C, 0x1ED044D),   # APER_CLK_CTRL: peripheral clocks on
+    (0xF8000108, 0x1E008),     # IO_PLL_CTRL
+    (0xF8000910, 0xF),         # LVL_SHFTR_EN
+]
+SECONDARY_PARK_ADDRESS = 0xFFFFFFF0
+# wfi; b <wfi> (little-endian words 0xe320f003, 0xeafffffd)
+SECONDARY_PARK_CODE = 0xEAFFFFFDE320F003
+
+PROMPT = "root@OpenWrt:"
+
+# name, shell command, check(output) -> error text or None
+CHECKS = []
+
+
+def check(name, command):
+    def register(func):
+        CHECKS.append((name, command, func))
+        return func
+    return register
+
+
+@check("device tree model", "cat /proc/device-tree/model; echo")
+def _model(out):
+    if "AntMiner S9" not in out:
+        return "model is not the Antminer S9 device tree"
+    return None
+
+
+@check("memory 512 MiB", "grep MemTotal /proc/meminfo")
+def _memory(out):
+    m = re.search(r"MemTotal:\s+(\d+) kB", out)
+    if not m:
+        return "no MemTotal"
+    kb = int(m.group(1))
+    # The kernel reserves a little; anything above 512 MiB means a wrong memory node.
+    if not 400 * 1024 < kb <= 512 * 1024:
+        return f"MemTotal is {kb} kB, expected up to 512 MiB"
+    return None
+
+
+@check("root filesystem", "mount")
+def _rootfs(out):
+    if not re.search(r"/dev/root on /rom type squashfs", out):
+        return "SquashFS is not mounted on /rom"
+    if not re.search(r"overlayfs:/overlay on / type overlay", out):
+        return "the overlay is not mounted on /"
+    return None
+
+
+@check("NAND partitions", "cat /proc/mtd")
+def _mtd(out):
+    expected = [
+        ("boot", 0x100000), ("u-boot", 0x200000), ("env", 0x80000),
+        ("script", 0x80000), ("fpga", 0x280000), ("kernel", 0x1000000),
+        ("rootfs", 0xE980000),
+    ]
+    found = re.findall(r'mtd(\d+): ([0-9a-f]+) [0-9a-f]+ "([^"]+)"', out)
+    names = [(name, int(size, 16)) for _, size, name in found]
+    if names != expected:
+        return f"partitions {names}, expected {expected}"
+    return None
+
+
+@check("Ethernet", "ip link show eth0")
+def _eth(out):
+    if "eth0:" not in out:
+        return "no eth0"
+    return None
+
+
+@check("LEDs", "ls /sys/class/leds")
+def _leds(out):
+    missing = [n for n in ("Green LED", "Red LED") if n not in out]
+    if missing:
+        return f"missing LEDs: {missing}"
+    return None
+
+
+@check("NAND tools", "nand_install --help && command -v nandwrite nanddump flash_erase ubiformat")
+def _nand_tools(out):
+    if "Usage: nand_install" not in out:
+        return "nand_install --help did not print its usage"
+    for tool in ("nandwrite", "nanddump", "flash_erase", "ubiformat"):
+        if f"/{tool}" not in out:
+            return f"{tool} is not installed"
+    return None
+
+
+@check("kernel errors", "dmesg | grep -E 'Oops|BUG:|Kernel panic|Unable to handle' || echo none")
+def _kernel_errors(out):
+    if out.strip().splitlines()[-1:] != ["none"]:
+        return "kernel reported errors"
+    return None
+
+
+def log(msg):
+    print(f"[s9-qemu-test] {msg}", flush=True)
+
+
+def decompress(src, dst):
+    """gunzip src into dst, ignoring data after the gzip stream."""
+    with open(src, "rb") as f:
+        data = f.read()
+    if data[:2] != b"\x1f\x8b":
+        shutil.copyfile(src, dst)
+        return
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    with open(dst, "wb") as out:
+        out.write(d.decompress(data))
+        out.write(d.flush())
+
+
+def pad_to_power_of_two(path):
+    """QEMU's SD card model needs a power-of-two size."""
+    size = os.path.getsize(path)
+    target = 1
+    while target < size:
+        target <<= 1
+    if target != size:
+        with open(path, "r+b") as f:
+            f.truncate(target)
+
+
+def first_partition_offset(path):
+    with open(path, "rb") as f:
+        mbr = f.read(512)
+    if mbr[510:512] != b"\x55\xaa":
+        raise SystemExit("the image has no MBR")
+    start = struct.unpack_from("<I", mbr, 446 + 8)[0]
+    return start * 512
+
+
+def mcopy(image, offset, name, dst):
+    subprocess.run(["mcopy", "-n", "-i", f"{image}@@{offset}", f"::{name}", dst], check=True)
+
+
+def fdt_nodes(blob):
+    """Walk a flattened device tree: yields (path, {property: bytes})."""
+    magic, _, off_struct, off_strings = struct.unpack_from(">IIII", blob, 0)
+    if magic != 0xD00DFEED:
+        raise ValueError("not a flattened device tree")
+
+    def string_at(off):
+        end = blob.index(b"\0", off_strings + off)
+        return blob[off_strings + off:end].decode()
+
+    pos = off_struct
+    path = []
+    props_stack = []
+    while True:
+        token = struct.unpack_from(">I", blob, pos)[0]
+        pos += 4
+        if token == 1:  # FDT_BEGIN_NODE
+            end = blob.index(b"\0", pos)
+            path.append(blob[pos:end].decode())
+            pos = (end + 4) & ~3
+            props_stack.append({})
+        elif token == 3:  # FDT_PROP
+            length, nameoff = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            props_stack[-1][string_at(nameoff)] = blob[pos:pos + length]
+            pos = (pos + length + 3) & ~3
+        elif token == 2:  # FDT_END_NODE
+            yield "/".join(path) or "/", props_stack.pop()
+            path.pop()
+        elif token == 4:  # FDT_NOP
+            continue
+        elif token == 9:  # FDT_END
+            return
+        else:
+            raise ValueError(f"bad FDT token {token}")
+
+
+def dtb_from_fit(fit_path, dst):
+    with open(fit_path, "rb") as f:
+        blob = f.read()
+    for path, props in fdt_nodes(blob):
+        if "/images/" in "/" + path and props.get("type", b"").rstrip(b"\0") == b"flat_dt":
+            data = props["data"]
+            if props.get("compression", b"none\0").rstrip(b"\0") not in (b"none", b""):
+                raise SystemExit("compressed DTB in fit.itb is not supported")
+            with open(dst, "wb") as out:
+                out.write(data)
+            return
+    raise SystemExit("no flat_dt image in fit.itb")
+
+
+def uboot_from_img(img_path, dst):
+    with open(img_path, "rb") as f:
+        data = f.read()
+    magic, _, _, size, load, entry = struct.unpack_from(">IIIIII", data, 0)
+    if magic != 0x27051956:
+        raise SystemExit("u-boot.img is not a legacy U-Boot image")
+    with open(dst, "wb") as out:
+        out.write(data[64:64 + size])
+    return load, entry
+
+
+class Console:
+    """The two UARTs of the board as UNIX sockets; ttyPS0 is UART1."""
+
+    def __init__(self, paths, transcript):
+        self.socks = []
+        for path in paths:
+            for _ in range(100):
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(path)
+                    break
+                except OSError:
+                    s.close()
+                    time.sleep(0.1)
+            else:
+                raise SystemExit(f"cannot connect to {path}")
+            self.socks.append(s)
+        self.buffers = [""] * len(self.socks)
+        self.transcript = transcript
+        self.active = len(self.socks) - 1
+
+    def poll(self, timeout):
+        ready, _, _ = select.select(self.socks, [], [], timeout)
+        for s in ready:
+            i = self.socks.index(s)
+            data = s.recv(65536)
+            if not data:
+                continue
+            text = data.decode("utf-8", "replace").replace("\r", "")
+            self.buffers[i] += text
+            self.transcript.write(text)
+            self.transcript.flush()
+            if "U-Boot" in self.buffers[i]:
+                self.active = i
+
+    def text(self):
+        return self.buffers[self.active]
+
+    def wait_for(self, pattern, timeout, start=0):
+        deadline = time.monotonic() + timeout
+        regex = re.compile(pattern)
+        while time.monotonic() < deadline:
+            m = regex.search(self.text(), start)
+            if m:
+                return m
+            self.poll(1)
+        return None
+
+    def send(self, text):
+        self.socks[self.active].sendall(text.encode())
+
+    def run(self, command, timeout=60):
+        start = len(self.text())
+        marker = f"__END_{int(time.monotonic() * 1000)}__"
+        self.send(f"{command}; echo {marker}\n")
+        # The second occurrence is the output (the first one is the echoed command).
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            chunk = self.text()[start:]
+            if chunk.count(marker) >= 2:
+                body = chunk.split(marker, 1)[1]
+                body = body.split("\n", 1)[1] if "\n" in body else ""
+                return body.rsplit(marker, 1)[0]
+            self.poll(1)
+        raise TimeoutError(f"no answer to: {command}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--qemu", required=True, help="AMD/Xilinx qemu-system-aarch64")
+    ap.add_argument("--image", required=True, help="openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz")
+    ap.add_argument("--workdir", default="qemu-test")
+    ap.add_argument("--timeout", type=int, default=600, help="seconds for U-Boot and OpenWrt to boot")
+    args = ap.parse_args()
+
+    os.makedirs(args.workdir, exist_ok=True)
+    work = os.path.abspath(args.workdir)
+    card = os.path.join(work, "sd.img")
+    log(f"unpacking {args.image}")
+    decompress(args.image, card)
+    pad_to_power_of_two(card)
+    offset = first_partition_offset(card)
+    for name in ("u-boot.img", "fit.itb", "boot.scr", "BOOT.BIN"):
+        mcopy(card, offset, name, os.path.join(work, name))
+    dtb = os.path.join(work, "board.dtb")
+    dtb_from_fit(os.path.join(work, "fit.itb"), dtb)
+    uboot = os.path.join(work, "u-boot.bin")
+    load, entry = uboot_from_img(os.path.join(work, "u-boot.img"), uboot)
+    log(f"U-Boot: load 0x{load:x}, entry 0x{entry:x}")
+
+    sockets = [os.path.join(work, f"uart{i}.sock") for i in (0, 1)]
+    for s in sockets:
+        if os.path.exists(s):
+            os.unlink(s)
+    cpus = 2
+    cmd = [args.qemu, "-machine", "arm-generic-fdt-7series,linux=on", "-m", "512M", "-smp", str(cpus),
+           "-display", "none", "-boot", "mode=5"]
+    for addr, value in FSBL_REGISTER_WRITES:
+        cmd += ["-device", f"loader,addr=0x{addr:x},data=0x{value:x},data-len=4"]
+    cmd += ["-device", f"loader,addr=0x{SECONDARY_PARK_ADDRESS:x},data=0x{SECONDARY_PARK_CODE:x},data-len=8"]
+    for cpu in range(1, cpus):
+        cmd += ["-device", f"loader,addr=0x{SECONDARY_PARK_ADDRESS:x},cpu-num={cpu}"]
+    cmd += ["-dtb", dtb,
+            "-device", f"loader,file={uboot},addr=0x{load:x},force-raw=on",
+            "-device", f"loader,addr=0x{entry:x},cpu-num=0",
+            "-drive", f"if=sd,format=raw,file={card}",
+            "-nic", "user"]
+    for i, s in enumerate(sockets):
+        cmd += ["-chardev", f"socket,id=uart{i},path={s},server=on,wait=off", "-serial", f"chardev:uart{i}"]
+    log("qemu: " + " ".join(cmd))
+
+    transcript = open(os.path.join(work, "console.log"), "w")
+    qemu_log = open(os.path.join(work, "qemu.log"), "w")
+    qemu = subprocess.Popen(cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
+    results = []
+    try:
+        con = Console(sockets, transcript)
+
+        def step(name, pattern, timeout):
+            m = con.wait_for(pattern, timeout)
+            if qemu.poll() is not None:
+                raise SystemExit(f"QEMU exited with {qemu.returncode}, see {work}/qemu.log")
+            results.append((name, m is not None, None if m else f"no '{pattern}' on the console"))
+            log(f"{'PASS' if m else 'FAIL'}: {name}")
+            return m is not None
+
+        ok = (step("U-Boot starts", r"U-Boot 20\d\d\.\d\d", 120)
+              and step("boot.scr runs", r"Booting OpenWrt from the SD card", 120)
+              and step("kernel starts", r"Linux version", 120)
+              and step("OpenWrt init", r"Please press Enter to activate this console", args.timeout))
+        if ok:
+            # procd may still be starting services: wait for a shell prompt.
+            for _ in range(10):
+                con.send("\n")
+                if con.wait_for(re.escape(PROMPT), 10, max(0, len(con.text()) - 200)):
+                    break
+            time.sleep(5)
+            con.run("true")
+            for name, command, func in CHECKS:
+                try:
+                    out = con.run(command)
+                    error = func(out)
+                except TimeoutError as e:
+                    error = str(e)
+                results.append((name, error is None, error))
+                log(f"{'PASS' if error is None else 'FAIL'}: {name}" + (f" ({error})" if error else ""))
+    finally:
+        qemu.kill()
+        qemu.wait()
+        transcript.close()
+        qemu_log.close()
+
+    failed = [r for r in results if not r[1]]
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    lines = ["| Check | Result |", "|---|---|"]
+    lines += [f"| {n} | {'pass' if ok else 'FAIL: ' + (e or '')} |" for n, ok, e in results]
+    if summary:
+        with open(summary, "a") as f:
+            f.write("### QEMU boot test\n\n" + "\n".join(lines) + "\n")
+    print("\n".join(lines))
+    log(f"console log: {work}/console.log")
+    if failed or not results:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
