@@ -111,19 +111,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: qemu-install
-          key: xilinx-qemu-${{ env.XILINX_QEMU_REF }}-ubuntu-24.04-v1
+          key: xilinx-qemu-${{ env.XILINX_QEMU_REF }}-ubuntu-24.04-v2
 
       - name: Build AMD/Xilinx QEMU
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
-            libfdt-dev libslirp-dev python3-venv flex bison
+            libfdt-dev libslirp-dev libgcrypt20-dev python3-venv flex bison
           git clone --depth 1 --branch "$XILINX_QEMU_REF" https://github.com/Xilinx/qemu.git qemu-src
           mkdir qemu-src/build && cd qemu-src/build
           ../configure --prefix="$GITHUB_WORKSPACE/qemu-install" --target-list=aarch64-softmmu \
             --enable-fdt=system --enable-slirp --disable-docs --disable-werror \
-            --disable-debug-info --disable-gtk --disable-sdl --disable-tools
+            --disable-debug-info --disable-gtk --disable-sdl --disable-tools \
+            --enable-gcrypt --disable-nettle
           make -j"$(nproc)" qemu-system-aarch64
           make install
 
@@ -149,7 +150,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y mtools libfdt1 libslirp0 libpixman-1-0
+          sudo apt-get install -y mtools libfdt1 libslirp0 libpixman-1-0 libgcrypt20
 
       - uses: actions/download-artifact@v4
         with:
