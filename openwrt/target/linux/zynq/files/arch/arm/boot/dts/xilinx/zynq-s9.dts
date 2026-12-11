@@ -18,7 +18,7 @@
 	#address-cells = <1>;
 	#size-cells = <1>;
 	model = "AntMiner S9 Miner Control Board";
-	compatible = "xlnx,zynq-7000";
+	compatible = "bitmain,antminer-s9", "xlnx,zynq-7000";
 
 	aliases {
 		ethernet0 = &gem0;

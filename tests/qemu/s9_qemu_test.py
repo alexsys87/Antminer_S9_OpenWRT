@@ -58,6 +58,7 @@ SECONDARY_PARK_ADDRESS = 0xFFFFFFF0
 SECONDARY_PARK_CODE = 0xEAFFFFFDE320F003
 
 PROMPT = "root@OpenWrt:"
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 # name, shell command, check(output) -> error text or None
 CHECKS = []
@@ -350,16 +351,24 @@ class Console:
 
     def run(self, command, timeout=60):
         start = len(self.text())
-        marker = f"__END_{int(time.monotonic() * 1000)}__"
-        self.send(f"{command}; echo {marker}\n")
-        # The second occurrence is the output (the first one is the echoed command).
+        tag = int(time.monotonic() * 1000)
+        marker = f"__END_{tag}__"
+        # The quotes keep the marker out of the echoed command line: ash
+        # redraws a long line as it wraps, so only the output has it whole.
+        self.send(f"{command}; echo __END_\"\"{tag}__\n")
         deadline = time.monotonic() + timeout
+        regex = re.compile(r"^" + re.escape(marker) + r"$", re.M)
         while time.monotonic() < deadline:
-            chunk = self.text()[start:]
-            if chunk.count(marker) >= 2:
-                body = chunk.split(marker, 1)[1]
-                body = body.split("\n", 1)[1] if "\n" in body else ""
-                return body.rsplit(marker, 1)[0]
+            chunk = ANSI_ESCAPE.sub("", self.text()[start:])
+            m = regex.search(chunk)
+            if m:
+                body = chunk[:m.start()]
+                # drop the echoed command line(s): everything up to the line
+                # that ends the command
+                end = body.rfind(f'__END_""{tag}__')
+                if end >= 0:
+                    body = body[end:].split("\n", 1)[1] if "\n" in body[end:] else ""
+                return body
             self.poll(1)
         raise TimeoutError(f"no answer to: {command}")
 
@@ -439,6 +448,7 @@ def main():
             time.sleep(5)
             con.run("true")
             for name, command, func in CHECKS:
+                out = ""
                 try:
                     out = con.run(command)
                     error = func(out)
@@ -448,6 +458,9 @@ def main():
                 results.append((name, error is None or skipped, error))
                 status = "SKIP" if skipped else "PASS" if error is None else "FAIL"
                 log(f"{status}: {name}" + (f" ({error})" if error else ""))
+                if error is not None and not skipped:
+                    for line in out.splitlines()[-20:]:
+                        print("    | " + line)
     finally:
         qemu.kill()
         qemu.wait()
