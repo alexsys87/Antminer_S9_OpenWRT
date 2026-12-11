@@ -22,7 +22,7 @@ KERNEL_PATCHVER:=6.6
 
 include $(INCLUDE_DIR)/target.mk
 
-KERNELNAME:=Image dtbs
+KERNELNAME:=Image zImage dtbs
 
 DEFAULT_PACKAGES += uboot-envtools mkf2fs e2fsprogs \
 	kmod-fs-msdos ubi-utils

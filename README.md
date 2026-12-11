@@ -137,7 +137,7 @@ git push origin v24.10.5-1
 |---|---|
 | `BOOT.BIN`, `u-boot.img` | загрузчик (SPL и U-Boot) |
 | `boot.scr` | скрипт загрузки с SD-карты |
-| `fit.itb` | ядро и DTB |
+| `fit.itb` | ядро (`zImage`, загружается по адресу `0x2000000`) и DTB |
 | `system.bit` | битстрим PL |
 | `boot-nand.scr`, `fpga.img` | скрипт загрузки и битстрим для NAND (их записывает `nand_install`) |
 

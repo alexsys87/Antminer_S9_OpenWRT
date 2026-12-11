@@ -40,8 +40,14 @@ import time
 import zlib
 
 # SLCR registers as the FSBL leaves them (the values QemuLauncher and PetaLinux use).
+# The PLL and CPU clock values are those of the board's ps7_init (U-Boot SPL):
+# ARM PLL x40 = 1333 MHz, CPU 666 MHz. With the reset values the kernel sees
+# a 433 MHz CPU, outside its operating points, and cpufreq fails with -EBUSY.
 FSBL_REGISTER_WRITES = [
     (0xF8000008, 0xDF0D),      # SLCR_UNLOCK
+    (0xF8000100, 0x28008),     # ARM_PLL_CTRL: x40
+    (0xF8000104, 0x20008),     # DDR_PLL_CTRL: x32
+    (0xF8000120, 0x1F000200),  # ARM_CLK_CTRL: ARM PLL / 2, all CPU clocks on
     (0xF8000140, 0x500801),    # GEM0_RCLK/clock control
     (0xF800012C, 0x1ED044D),   # APER_CLK_CTRL: peripheral clocks on
     (0xF8000108, 0x1E008),     # IO_PLL_CTRL
@@ -55,6 +61,8 @@ PROMPT = "root@OpenWrt:"
 
 # name, shell command, check(output) -> error text or None
 CHECKS = []
+# An error text that starts with SKIP is a check QEMU cannot run.
+SKIP = "SKIP: "
 
 
 def check(name, command):
@@ -92,15 +100,24 @@ def _rootfs(out):
     return None
 
 
+# NAND layout shared with U-Boot (mtdparts) and nand_install: (name, offset, size)
+NAND_LAYOUT = [
+    ("boot", 0x0, 0x100000), ("u-boot", 0x100000, 0x200000),
+    ("env", 0x300000, 0x80000), ("script", 0x380000, 0x80000),
+    ("fpga", 0x400000, 0x280000), ("kernel", 0x680000, 0x1000000),
+    ("rootfs", 0x1680000, 0xE980000),
+]
+
+
 @check("NAND partitions", "cat /proc/mtd")
 def _mtd(out):
-    expected = [
-        ("boot", 0x100000), ("u-boot", 0x200000), ("env", 0x80000),
-        ("script", 0x80000), ("fpga", 0x280000), ("kernel", 0x1000000),
-        ("rootfs", 0xE980000),
-    ]
     found = re.findall(r'mtd(\d+): ([0-9a-f]+) [0-9a-f]+ "([^"]+)"', out)
+    if not found:
+        # The pl35x model of QEMU has no PrimeCell ID, so Linux does not
+        # probe the NAND controller; the layout is checked in the DTB instead.
+        return SKIP + "no NAND in QEMU (pl35x model without PrimeCell ID)"
     names = [(name, int(size, 16)) for _, size, name in found]
+    expected = [(name, size) for name, _, size in NAND_LAYOUT]
     if names != expected:
         return f"partitions {names}, expected {expected}"
     return None
@@ -135,6 +152,38 @@ def _nand_tools(out):
 def _kernel_errors(out):
     if out.strip().splitlines()[-1:] != ["none"]:
         return "kernel reported errors"
+    return None
+
+
+# Boot log anomalies seen on this board before; each one is a firmware bug.
+KERNEL_ANOMALIES = [
+    "Ignoring memory block",             # kernel loaded at a wrong address
+    "no interrupt-affinity property",    # PMU node without interrupt-affinity
+    "Failed to change cpu frequency",    # CPU clock outside the operating points
+    "failed to set clock rate",
+]
+
+
+@check("kernel boot log", "dmesg | grep -iE '" + "|".join(KERNEL_ANOMALIES) + "' || echo none")
+def _kernel_anomalies(out):
+    lines = out.strip().splitlines()
+    if lines[-1:] != ["none"]:
+        return "; ".join(lines[:5])
+    return None
+
+
+def check_nand_layout(dtb_path):
+    """The NAND partitions of the DTB in fit.itb against NAND_LAYOUT."""
+    with open(dtb_path, "rb") as f:
+        blob = f.read()
+    found = []
+    for path, props in fdt_nodes(blob):
+        if "/partitions/partition@" in "/" + path and "label" in props:
+            offset, size = struct.unpack(">II", props["reg"][:8])
+            found.append((props["label"].rstrip(b"\0").decode(), offset, size))
+    found.sort(key=lambda p: p[1])
+    if found != NAND_LAYOUT:
+        return f"DTB partitions {found}, expected {NAND_LAYOUT}"
     return None
 
 
@@ -356,6 +405,9 @@ def main():
     qemu_log = open(os.path.join(work, "qemu.log"), "w")
     qemu = subprocess.Popen(cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
     results = []
+    error = check_nand_layout(dtb)
+    results.append(("NAND layout in the DTB", error is None, error))
+    log(f"{'PASS' if error is None else 'FAIL'}: NAND layout in the DTB" + (f" ({error})" if error else ""))
     try:
         con = Console(sockets, transcript)
 
@@ -385,8 +437,10 @@ def main():
                     error = func(out)
                 except TimeoutError as e:
                     error = str(e)
-                results.append((name, error is None, error))
-                log(f"{'PASS' if error is None else 'FAIL'}: {name}" + (f" ({error})" if error else ""))
+                skipped = error is not None and error.startswith(SKIP)
+                results.append((name, error is None or skipped, error))
+                status = "SKIP" if skipped else "PASS" if error is None else "FAIL"
+                log(f"{status}: {name}" + (f" ({error})" if error else ""))
     finally:
         qemu.kill()
         qemu.wait()
@@ -396,7 +450,8 @@ def main():
     failed = [r for r in results if not r[1]]
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = ["| Check | Result |", "|---|---|"]
-    lines += [f"| {n} | {'pass' if ok else 'FAIL: ' + (e or '')} |" for n, ok, e in results]
+    lines += [f"| {n} | {('skip: ' + e[len(SKIP):]) if ok and e else 'pass' if ok else 'FAIL: ' + (e or '')} |"
+              for n, ok, e in results]
     if summary:
         with open(summary, "a") as f:
             f.write("### QEMU boot test\n\n" + "\n".join(lines) + "\n")

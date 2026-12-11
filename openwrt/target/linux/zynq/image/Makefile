@@ -109,8 +109,15 @@ define Device/xlnx_zynq-zc702
 endef
 TARGET_DEVICES += xlnx_zynq-zc702
 
+# Antminer S9: self-decompressing zImage in the FIT, loaded at 32 MiB.
+# Device/FitImageGzip (gzip Image at 0x8000) is not used here: with it the
+# kernel drops all of RAM ("OF: fdt: Ignoring memory block 0x0 - 0x20000000").
+# zImage relocates itself and works out PHYS_OFFSET on its own.
 define Device/Antminer_s9
-  $(call Device/FitImageGzip)
+  KERNEL_SUFFIX := -fit-zImage.itb
+  KERNEL = kernel-bin | fit none $$(DTS_DIR)/$$(DEVICE_DTS).dtb
+  KERNEL_NAME := zImage
+  KERNEL_LOADADDR := 0x2000000
   DEVICE_VENDOR := Antminer
   DEVICE_MODEL := S9 (C45)
   DEVICE_DTS := zynq-s9

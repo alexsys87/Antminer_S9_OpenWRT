@@ -76,6 +76,7 @@
 		interrupt-parent = <&intc>;
 		interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-affinity = <&cpu0>, <&cpu1>;
 	};
 
 	regulator_vccpint: fixedregulator {
