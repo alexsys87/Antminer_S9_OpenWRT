@@ -121,7 +121,7 @@ define Device/Antminer_s9
   DEVICE_VENDOR := Antminer
   DEVICE_MODEL := S9 (C45)
   DEVICE_DTS := zynq-s9
-  DEVICE_PACKAGES := nand-utils kmod-fs-vfat
+  DEVICE_PACKAGES := nand-utils ubi-utils kmod-fs-vfat
   IMAGE/sdcard.img.gz := antminer-s9-sdcard | gzip
 endef
 TARGET_DEVICES += Antminer_s9

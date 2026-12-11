@@ -138,13 +138,20 @@ def _leds(out):
     return None
 
 
-@check("NAND tools", "nand_install --help && command -v nandwrite nanddump flash_erase ubiformat")
+# Everything nand_install runs that is not a shell builtin
+NAND_TOOLS = ("flash_erase", "nandwrite", "nanddump", "ubiformat", "ubiattach",
+              "ubidetach", "ubimkvol", "cmp", "mktemp")
+
+
+# busybox ash "command -v" looks up only its first argument: one call per tool
+@check("NAND tools", "nand_install --help; for t in " + " ".join(NAND_TOOLS)
+       + "; do command -v $t || echo \"missing $t\"; done")
 def _nand_tools(out):
     if "Usage: nand_install" not in out:
         return "nand_install --help did not print its usage"
-    for tool in ("nandwrite", "nanddump", "flash_erase", "ubiformat"):
-        if f"/{tool}" not in out:
-            return f"{tool} is not installed"
+    missing = re.findall(r"^missing (\S+)", out, re.M)
+    if missing:
+        return f"not installed: {', '.join(missing)}"
     return None
 
 
@@ -456,6 +463,13 @@ def main():
         with open(summary, "a") as f:
             f.write("### QEMU boot test\n\n" + "\n".join(lines) + "\n")
     print("\n".join(lines))
+    # Warnings and errors of the boot in the job log (artifacts may not be at hand)
+    with open(os.path.join(work, "console.log"), errors="replace") as f:
+        suspicious = [line.rstrip() for line in f
+                      if re.search(r"warn|error|fail|unable|cannot|can't|invalid|timeout|\bbad\b", line, re.I)]
+    log(f"{len(suspicious)} suspicious console lines:")
+    for line in suspicious[:200]:
+        print("    " + line)
     log(f"console log: {work}/console.log")
     if failed or not results:
         sys.exit(1)
