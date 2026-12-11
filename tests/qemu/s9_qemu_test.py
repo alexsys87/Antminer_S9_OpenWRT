@@ -58,6 +58,9 @@ SECONDARY_PARK_ADDRESS = 0xFFFFFFF0
 SECONDARY_PARK_CODE = 0xEAFFFFFDE320F003
 
 PROMPT = "root@OpenWrt:"
+# Console silences while booting: reported from 5 s, a hang from 30 s
+CONSOLE_PAUSE_REPORT = 5.0
+CONSOLE_PAUSE_MAX = 30.0
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 # name, shell command, check(output) -> error text or None
@@ -177,6 +180,34 @@ def _kernel_anomalies(out):
     lines = out.strip().splitlines()
     if lines[-1:] != ["none"]:
         return "; ".join(lines[:5])
+    return None
+
+
+# A pause in the kernel log longer than this, before procd has finished
+# starting the system, counts as a hang.
+MAX_BOOT_GAP = 10.0
+
+
+@check("no boot stalls", "dmesg")
+def _boot_stalls(out):
+    stamps = []
+    for line in out.splitlines():
+        m = re.match(r"\[\s*(\d+\.\d+)\]\s?(.*)", line)
+        if m:
+            stamps.append((float(m.group(1)), m.group(2)))
+            if "init complete" in line:
+                break
+    gaps = [(b[0] - a[0], a, b) for a, b in zip(stamps, stamps[1:])]
+    for gap, a, b in gaps:
+        if gap >= 2:
+            log(f"pause of {gap:.1f} s in the kernel log:")
+            print(f"    [{a[0]:12.6f}] {a[1]}\n    [{b[0]:12.6f}] {b[1]}")
+    if stamps:
+        log(f"kernel log up to the end of init: {stamps[-1][0]:.1f} s")
+    long_gaps = [g for g in gaps if g[0] >= MAX_BOOT_GAP]
+    if long_gaps:
+        gap, a, b = max(long_gaps)
+        return f"{len(long_gaps)} pause(s) of {MAX_BOOT_GAP:.0f} s or more, longest {gap:.1f} s before '{b[1][:60]}'"
     return None
 
 
@@ -318,6 +349,10 @@ class Console:
         self.buffers = [""] * len(self.socks)
         self.transcript = transcript
         self.active = len(self.socks) - 1
+        # silences on the console while booting: (seconds, line before, line after)
+        self.last_output = time.monotonic()
+        self.booting = True
+        self.pauses = []
 
     def poll(self, timeout):
         ready, _, _ = select.select(self.socks, [], [], timeout)
@@ -327,6 +362,12 @@ class Console:
             if not data:
                 continue
             text = data.decode("utf-8", "replace").replace("\r", "")
+            now = time.monotonic()
+            if self.booting and now - self.last_output >= CONSOLE_PAUSE_REPORT:
+                before = self.buffers[i].rstrip("\n").rsplit("\n", 1)[-1]
+                after = text.lstrip("\n").split("\n", 1)[0]
+                self.pauses.append((now - self.last_output, before, after))
+            self.last_output = now
             self.buffers[i] += text
             self.transcript.write(text)
             self.transcript.flush()
@@ -439,6 +480,17 @@ def main():
               and step("boot.scr runs", r"Booting OpenWrt from the SD card", 120)
               and step("kernel starts", r"Linux version", 120)
               and step("OpenWrt init", r"Please press Enter to activate this console", args.timeout))
+        con.booting = False
+        for pause, before, after in con.pauses:
+            log(f"console silent for {pause:.1f} s between:")
+            print(f"    {ANSI_ESCAPE.sub('', before)[:120]}\n    {ANSI_ESCAPE.sub('', after)[:120]}")
+        hangs = [p for p in con.pauses if p[0] >= CONSOLE_PAUSE_MAX]
+        error = None
+        if hangs:
+            pause, _, after = max(hangs)
+            error = f"console silent for {pause:.0f} s before '{ANSI_ESCAPE.sub('', after)[:60]}'"
+        if ok:
+            results.append((f"no console pauses of {CONSOLE_PAUSE_MAX:.0f} s or more", error is None, error))
         if ok:
             # procd may still be starting services: wait for a shell prompt.
             for _ in range(10):
