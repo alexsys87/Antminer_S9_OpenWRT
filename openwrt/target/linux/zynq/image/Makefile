@@ -28,7 +28,8 @@ endef
 
 # Antminer S9: SPL BOOT.BIN + u-boot.img (mainline U-Boot with the board
 # patches of alpine_linux_manual); distro boot runs boot.scr from the FAT
-# partition. boot-nand.scr and fpga.img are for nand_install (NAND boot).
+# partition. boot-nand.scr is for nand_install (NAND boot); nand_install
+# writes system.bit as it is into the fpga partition.
 define Build/antminer-s9-sdcard
 	rm -rf $@.files $@.boot
 	mkdir -p $@.files
@@ -37,14 +38,11 @@ define Build/antminer-s9-sdcard
 	mkimage -A arm -O linux -T script -C none -n boot-nand \
 		-d antminer_s9-boot-nand.cmd $@.files/boot-nand.scr
 	# The bitstream is optional: without $(DEVICE_NAME)-system.bit.gz the card
-	# gets no system.bit/fpga.img and the PL stays unconfigured (as in alpine).
-	# U-Boot of the S9 has no unzip: the bitstream goes on the card unpacked.
-	# fpga.img (NAND, fpga loadmk) wraps the raw .bin data, not the .bit file.
+	# gets no system.bit and the PL stays unconfigured (as in alpine). It goes
+	# on the card unpacked, as Vivado writes it, so it is easy to replace;
+	# U-Boot also loads system.bit.gz (unzip) if the user puts one there.
 	if [ -f $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz ]; then \
-		gzip -dc $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz > $@.files/system.bit && \
-		./bit2bin.py $@.files/system.bit $@.files/system.bin && \
-		mkimage -A arm -T firmware -C none -n bitstream \
-			-d $@.files/system.bin $@.files/fpga.img; \
+		gzip -dc $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-system.bit.gz > $@.files/system.bit; \
 	fi
 	mkfs.fat $@.boot -C $(FAT32_BLOCKS)
 	mcopy -i $@.boot $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-BOOT.BIN ::BOOT.BIN
@@ -53,7 +51,6 @@ define Build/antminer-s9-sdcard
 	mcopy -i $@.boot $@.files/boot.scr ::boot.scr
 	mcopy -i $@.boot $@.files/boot-nand.scr ::boot-nand.scr
 	[ ! -f $@.files/system.bit ] || mcopy -i $@.boot $@.files/system.bit ::system.bit
-	[ ! -f $@.files/fpga.img ] || mcopy -i $@.boot $@.files/fpga.img ::fpga.img
 	./gen_zynq_sdcard_img.sh $@ \
 		$@.boot \
 		$(IMAGE_ROOTFS) \

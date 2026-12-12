@@ -69,11 +69,48 @@ CHECKS = []
 SKIP = "SKIP: "
 
 
-def check(name, command):
+# busybox ash in OpenWrt edits at most 512 characters per line
+# (FEATURE_EDITING_MAX_LEN): a longer command never ends. A check may give a
+# list of commands; they run one after another in the same shell.
+MAX_COMMAND = 480
+
+
+def check(name, command, timeout=60):
+    commands = command if isinstance(command, list) else [command]
+    for c in commands:
+        assert len(c) <= MAX_COMMAND, f"check '{name}': command of {len(c)} characters"
+
     def register(func):
-        CHECKS.append((name, command, func))
+        CHECKS.append((name, commands, func, timeout))
         return func
     return register
+
+
+# Filled in by main(): the OpenWrt release the image must be (--expect-release)
+# and the kernel series of the target (KERNEL_PATCHVER of its Makefile).
+EXPECTED = {"release": None, "kernel": None}
+TARGET_MAKEFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "..", "openwrt", "target", "linux", "zynq", "Makefile")
+
+
+def target_kernel_series():
+    with open(TARGET_MAKEFILE) as f:
+        m = re.search(r"^KERNEL_PATCHVER:=(\S+)", f.read(), re.M)
+    return m.group(1) if m else None
+
+
+@check("OpenWrt release and kernel",
+       '. /etc/openwrt_release; echo "release=$DISTRIB_RELEASE"; echo "kernel=$(uname -r)"')
+def _release(out):
+    found = dict(re.findall(r"^(release|kernel)=(\S*)", out, re.M))
+    release, kernel = found.get("release", ""), found.get("kernel", "")
+    want = EXPECTED["release"]
+    if want and release != want.lstrip("v"):
+        return f"OpenWrt {release or '?'}, expected {want.lstrip('v')}"
+    series = EXPECTED["kernel"]
+    if series and not (kernel == series or kernel.startswith(series + ".")):
+        return f"kernel {kernel or '?'}, expected {series}.x"
+    return None
 
 
 @check("device tree model", "cat /proc/device-tree/model; echo")
@@ -251,6 +288,50 @@ def _boot_stalls(out):
     return None
 
 
+# The board has no RTC: sysfixtime starts the clock from the newest file in
+# /etc (the build date on a new image). savetime (shutdown) and the ntp
+# hotplug script keep the synced time in /etc/savetime; the iface hotplug
+# script restarts ntpd when a default route appears.
+@check("clock keeping without RTC",
+       "ls /etc/rc.d/ | grep savetime; ls /etc/hotplug.d/ntp/20-savetime /etc/hotplug.d/iface/30-ntp-sync")
+def _clock_files(out):
+    missing = [f for f in ("K89savetime", "/etc/hotplug.d/ntp/20-savetime",
+                           "/etc/hotplug.d/iface/30-ntp-sync") if f not in out]
+    return "missing: " + ", ".join(missing) if missing else None
+
+
+# Last check: it switches lan to DHCP (QEMU user networking hands out an
+# address and a default route) and waits for ntpd to set the clock.
+NTP_SYNC_SCRIPT = [
+    "t0=$(date +%s); u0=$(cut -d. -f1 /proc/uptime); "
+    "uci set network.lan.proto=dhcp; uci commit network; service network restart",
+    "i=0; while [ $i -lt 30 ] && ! ip -4 route | grep -q ^default; do sleep 1; i=$((i+1)); done; "
+    "ip -4 route | grep -q ^default && echo route=yes || echo route=no; "
+    "nslookup 0.openwrt.pool.ntp.org >/dev/null 2>&1 && echo dns=yes || echo dns=no",
+    # jump: how far the clock moved beyond the time that passed (uptime)
+    "jump() { echo $(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); }; "
+    "i=0; while [ $i -lt 60 ] && [ $(jump) -le 3600 ]; do sleep 1; i=$((i+1)); done; echo jump=$(jump)",
+    "echo saved=$(( $(date +%s) - $(date -r /etc/savetime +%s 2>/dev/null || echo 0) )); "
+    "logread | grep -c ntp-sync | sed 's/^/restarts=/'",
+]
+
+
+@check("clock set by NTP once a route appears", NTP_SYNC_SCRIPT, timeout=150)
+def _ntp_sync(out):
+    v = dict(re.findall(r"^(route|dns|jump|saved|restarts)=(\S+)", out, re.M))
+    if v.get("route") != "yes":
+        return SKIP + "no default route from QEMU's DHCP"
+    if v.get("dns") != "yes":
+        return SKIP + "no DNS for the NTP pool"
+    if v.get("restarts", "0") == "0":
+        return "the iface hotplug script did not restart ntpd"
+    if int(v.get("jump", "0")) <= 3600:
+        return "the clock did not move within 60 s of the default route"
+    if int(v.get("saved", "999999")) > 120:
+        return "the synced time was not stored in /etc/savetime"
+    return None
+
+
 def check_nand_layout(dtb_path):
     """The NAND partitions of the DTB in fit.itb against NAND_LAYOUT."""
     with open(dtb_path, "rb") as f:
@@ -326,20 +407,17 @@ def check_overlay_marker(path):
     return None
 
 
-def check_fpga_image(path):
-    """fpga.img must suit "fpga loadmk" of boot-nand.scr: a legacy U-Boot
-    image whose data is the raw bitstream (dummy words, then the sync word
-    0xaa995566), not the .bit file, and that fits the fpga partition."""
+def check_bitstream(path):
+    """system.bit must suit boot.scr/boot-nand.scr and nand_install: a Vivado
+    .bit file (header 00 09 0f f0 ..., "fpga loadb" parses it) whose raw data
+    starts with the sync word 0xaa995566, and that fits the fpga partition
+    (nand_install writes it there as it is)."""
     with open(path, "rb") as f:
         data = f.read()
-    if len(data) < 64 or struct.unpack_from(">I", data, 0)[0] != 0x27051956:
-        return "not a legacy U-Boot image"
-    size = struct.unpack_from(">I", data, 12)[0]
-    if 64 + size != len(data):
-        return f"image size {size} does not match the file"
-    payload = data[64:64 + size]
-    if payload[:4] != b"\xff\xff\xff\xff" or b"\xaa\x99\x55\x66" not in payload[:256]:
-        return "data is not a raw bitstream (.bin); fpga loadmk would reject it"
+    if data[:4] != b"\x00\x09\x0f\xf0":
+        return "not a Vivado .bit file (no .bit header)"
+    if b"\xaa\x99\x55\x66" not in data[:512]:
+        return "no sync word 0xaa995566 after the .bit header"
     fpga_size = next(sz for name, _, sz in NAND_LAYOUT if name == "fpga")
     if len(data) > fpga_size:
         return f"{len(data)} bytes do not fit the fpga partition (0x{fpga_size:x})"
@@ -503,7 +581,10 @@ def main():
     ap.add_argument("--image", required=True, help="openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz")
     ap.add_argument("--workdir", default="qemu-test")
     ap.add_argument("--timeout", type=int, default=600, help="seconds for U-Boot and OpenWrt to boot")
+    ap.add_argument("--expect-release", help="OpenWrt release the image must be, e.g. v25.12.6")
     args = ap.parse_args()
+    EXPECTED["release"] = args.expect_release
+    EXPECTED["kernel"] = target_kernel_series()
 
     os.makedirs(args.workdir, exist_ok=True)
     work = os.path.abspath(args.workdir)
@@ -548,17 +629,17 @@ def main():
     error = check_overlay_marker(card)
     results.append(("overlay marker after the squashfs", error is None, error))
     log(f"{'PASS' if error is None else 'FAIL'}: overlay marker after the squashfs" + (f" ({error})" if error else ""))
-    fpga_img = os.path.join(work, "fpga.img")
+    bit = os.path.join(work, "system.bit")
     try:
-        mcopy(card, offset, "fpga.img", fpga_img)
+        mcopy(card, offset, "system.bit", bit)
     except subprocess.CalledProcessError:
-        fpga_img = None
-    if fpga_img is None:
-        log("SKIP: fpga.img for NAND (no bitstream on the card)")
+        bit = None
+    if bit is None:
+        log("SKIP: system.bit for U-Boot and NAND (no bitstream on the card)")
     else:
-        error = check_fpga_image(fpga_img)
-        results.append(("fpga.img for fpga loadmk", error is None, error))
-        log(f"{'PASS' if error is None else 'FAIL'}: fpga.img for fpga loadmk" + (f" ({error})" if error else ""))
+        error = check_bitstream(bit)
+        results.append(("system.bit for fpga loadb and NAND", error is None, error))
+        log(f"{'PASS' if error is None else 'FAIL'}: system.bit for fpga loadb and NAND" + (f" ({error})" if error else ""))
     error = check_nand_layout(dtb)
     results.append(("NAND layout in the DTB", error is None, error))
     log(f"{'PASS' if error is None else 'FAIL'}: NAND layout in the DTB" + (f" ({error})" if error else ""))
@@ -602,10 +683,11 @@ def main():
                     break
             time.sleep(5)
             con.run("true")
-            for name, command, func in CHECKS:
+            for name, commands, func, timeout in CHECKS:
                 out = ""
                 try:
-                    out = con.run(command)
+                    for command in commands:
+                        out += con.run(command, timeout)
                     error = func(out)
                 except TimeoutError as e:
                     error = str(e)

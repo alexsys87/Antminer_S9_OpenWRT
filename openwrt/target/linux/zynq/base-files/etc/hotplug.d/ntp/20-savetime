@@ -1,0 +1,7 @@
+# The Antminer S9 has no RTC. sysfixtime sets the clock at boot to the newest
+# file in /etc, so keep the time ntpd set in the mtime of /etc/savetime: the
+# next boot then starts from it instead of the firmware build date.
+# hotplug-call sources this file: no exit.
+if [ "$ACTION" = step ] || [ "$ACTION" = stratum ]; then
+	touch /etc/savetime
+fi

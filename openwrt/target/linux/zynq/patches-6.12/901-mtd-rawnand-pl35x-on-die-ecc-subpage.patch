@@ -1,0 +1,34 @@
+From: Antminer S9 OpenWrt
+Subject: mtd: rawnand: pl35x: allow subpage access with on-die ECC
+
+The controller sets NAND_NO_SUBPAGE_WRITE for every chip. With on-die ECC
+the chip computes ECC itself, so subpage reads and writes work: enable
+them, together with the Micron subpage hooks (900-...).
+
+---
+--- a/drivers/mtd/nand/raw/pl35x-nand-controller.c
++++ b/drivers/mtd/nand/raw/pl35x-nand-controller.c
+@@ -938,6 +938,15 @@
+ 	return ret;
+ }
+ 
++static void pl35x_nand_setup_ondie_ecc(struct nand_chip *chip)
++{
++	/* NAND with on-die ECC supports subpage reads */
++	chip->options |= NAND_SUBPAGE_READ;
++
++	/* NAND with on-die ECC may support subpage writes */
++	chip->options &= ~(NAND_NO_SUBPAGE_WRITE);
++}
++
+ static int pl35x_nand_attach_chip(struct nand_chip *chip)
+ {
+ 	const struct nand_ecc_props *requirements =
+@@ -972,6 +981,7 @@
+ 
+ 	switch (chip->ecc.engine_type) {
+ 	case NAND_ECC_ENGINE_TYPE_ON_DIE:
++		pl35x_nand_setup_ondie_ecc(chip);
+ 		dev_dbg(nfc->dev, "Using on-die hardware ECC\n");
+ 		/* Keep these legacy BBT descriptors for ON_DIE situations */
+ 		chip->bbt_td = &bbt_main_descr;
