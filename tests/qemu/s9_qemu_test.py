@@ -69,9 +69,19 @@ CHECKS = []
 SKIP = "SKIP: "
 
 
+# busybox ash in OpenWrt edits at most 512 characters per line
+# (FEATURE_EDITING_MAX_LEN): a longer command never ends. A check may give a
+# list of commands; they run one after another in the same shell.
+MAX_COMMAND = 480
+
+
 def check(name, command, timeout=60):
+    commands = command if isinstance(command, list) else [command]
+    for c in commands:
+        assert len(c) <= MAX_COMMAND, f"check '{name}': command of {len(c)} characters"
+
     def register(func):
-        CHECKS.append((name, command, func, timeout))
+        CHECKS.append((name, commands, func, timeout))
         return func
     return register
 
@@ -292,19 +302,18 @@ def _clock_files(out):
 
 # Last check: it switches lan to DHCP (QEMU user networking hands out an
 # address and a default route) and waits for ntpd to set the clock.
-NTP_SYNC_SCRIPT = (
+NTP_SYNC_SCRIPT = [
     "t0=$(date +%s); u0=$(cut -d. -f1 /proc/uptime); "
-    "uci set network.lan.proto=dhcp; uci commit network; service network restart; "
+    "uci set network.lan.proto=dhcp; uci commit network; service network restart",
     "i=0; while [ $i -lt 30 ] && ! ip -4 route | grep -q ^default; do sleep 1; i=$((i+1)); done; "
     "ip -4 route | grep -q ^default && echo route=yes || echo route=no; "
-    "nslookup 0.openwrt.pool.ntp.org >/dev/null 2>&1 && echo dns=yes || echo dns=no; "
-    "i=0; while [ $i -lt 60 ]; do "
-    "j=$(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); "
-    "[ $j -gt 3600 ] && break; sleep 1; i=$((i+1)); done; "
-    "echo jump=$(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); "
+    "nslookup 0.openwrt.pool.ntp.org >/dev/null 2>&1 && echo dns=yes || echo dns=no",
+    # jump: how far the clock moved beyond the time that passed (uptime)
+    "jump() { echo $(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); }; "
+    "i=0; while [ $i -lt 60 ] && [ $(jump) -le 3600 ]; do sleep 1; i=$((i+1)); done; echo jump=$(jump)",
     "echo saved=$(( $(date +%s) - $(date -r /etc/savetime +%s 2>/dev/null || echo 0) )); "
-    "logread | grep -c ntp-sync | sed 's/^/restarts=/'"
-)
+    "logread | grep -c ntp-sync | sed 's/^/restarts=/'",
+]
 
 
 @check("clock set by NTP once a route appears", NTP_SYNC_SCRIPT, timeout=150)
@@ -677,10 +686,11 @@ def main():
                     break
             time.sleep(5)
             con.run("true")
-            for name, command, func, timeout in CHECKS:
+            for name, commands, func, timeout in CHECKS:
                 out = ""
                 try:
-                    out = con.run(command, timeout)
+                    for command in commands:
+                        out += con.run(command, timeout)
                     error = func(out)
                 except TimeoutError as e:
                     error = str(e)
