@@ -1,677 +1,723 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Bitmain Antminer S9 control board (Xilinx Zynq-7010, 512 MiB DDR3,
+ * 256 MiB Micron NAND).
+ *
+ * Clock specifiers are indexes into the clock-output-names list of clkc
+ * (the name is given in a comment next to each one).
+ */
+
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
 / {
-	#address-cells = <0x1>;
-	#size-cells = <0x1>;
+	#address-cells = <1>;
+	#size-cells = <1>;
 	model = "AntMiner S9 Miner Control Board";
-	compatible = "xlnx,zynq-7000";
+	compatible = "bitmain,antminer-s9", "xlnx,zynq-7000";
+
+	aliases {
+		ethernet0 = &gem0;
+		serial0 = &uart1;
+		mmc0 = &sdhci0;
+	};
+
+	chosen {
+		bootargs = "earlycon";
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x20000000>;		/* 512 MiB */
+	};
 
 	cpus {
-		#address-cells = <0x1>;
-		#size-cells = <0x0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
 
-		cpu@0 {
+		cpu0: cpu@0 {
 			compatible = "arm,cortex-a9";
 			device_type = "cpu";
-			reg = <0x0>;
-			clocks = <0x1 0x3>;
-			clock-latency = <0x3e8>;
-			cpu0-supply = <0x2>;
-			operating-points = <0xa2c2a 0xf4240 0x51615 0xf4240>;
+			reg = <0>;
+			clocks = <&clkc 3>;		/* cpu_6or4x */
+			clock-latency = <1000>;
+			cpu0-supply = <&regulator_vccpint>;
+			operating-points = <
+				/* kHz    uV */
+				666666  1000000
+				333333  1000000
+			>;
 		};
 
-		cpu@1 {
+		cpu1: cpu@1 {
 			compatible = "arm,cortex-a9";
 			device_type = "cpu";
-			reg = <0x1>;
-			clocks = <0x1 0x3>;
+			reg = <1>;
+			clocks = <&clkc 3>;		/* cpu_6or4x */
 		};
 	};
 
-	fpga-full {
+	fpga_full: fpga-full {
 		compatible = "fpga-region";
-		fpga-mgr = <0x3>;
-		#address-cells = <0x1>;
-		#size-cells = <0x1>;
+		fpga-mgr = <&devcfg>;
+		#address-cells = <1>;
+		#size-cells = <1>;
 		ranges;
 	};
 
 	pmu@f8891000 {
 		compatible = "arm,cortex-a9-pmu";
-		interrupts = <0x0 0x5 0x4 0x0 0x6 0x4>;
-		interrupt-parent = <0x4>;
-		reg = <0xf8891000 0x1000 0xf8893000 0x1000>;
+		reg = <0xf8891000 0x1000>, <0xf8893000 0x1000>;
+		interrupt-parent = <&intc>;
+		interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-affinity = <&cpu0>, <&cpu1>;
 	};
 
-	fixedregulator {
+	regulator_vccpint: fixedregulator {
 		compatible = "regulator-fixed";
 		regulator-name = "VCCPINT";
-		regulator-min-microvolt = <0xf4240>;
-		regulator-max-microvolt = <0xf4240>;
+		regulator-min-microvolt = <1000000>;
+		regulator-max-microvolt = <1000000>;
 		regulator-boot-on;
 		regulator-always-on;
-		linux,phandle = <0x2>;
-		phandle = <0x2>;
 	};
 
-	amba {
+	gpio-keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		reset-btn {
+			label = "KEY_RESTART";
+			gpios = <&gpio0 47 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+
+		ip-report-btn {
+			label = "BTN_0";
+			gpios = <&gpio0 51 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_0>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-green {
+			label = "Green LED";
+			gpios = <&gpio0 38 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "default-on";
+		};
+
+		led-red {
+			label = "Red LED";
+			gpios = <&gpio0 37 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "default-on";
+		};
+
+		led-red-inside {
+			label = "Red LED (inside)";
+			gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "heartbeat";
+		};
+	};
+
+	/* Processing system (PS) peripherals */
+	amba: amba {
 		u-boot,dm-pre-reloc;
 		compatible = "simple-bus";
-		#address-cells = <0x1>;
-		#size-cells = <0x1>;
-		interrupt-parent = <0x4>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		interrupt-parent = <&intc>;
 		ranges;
 
-		adc@f8007100 {
-			compatible = "xlnx,zynq-xadc-1.00.a";
-			reg = <0xf8007100 0x20>;
-			interrupts = <0x0 0x7 0x4>;
-			interrupt-parent = <0x4>;
-			clocks = <0x1 0xc>;
-		};
-
-		can@e0008000 {
-			compatible = "xlnx,zynq-can-1.0";
-			status = "disabled";
-			clocks = <0x1 0x13 0x1 0x24>;
-			clock-names = "can_clk", "pclk";
-			reg = <0xe0008000 0x1000>;
-			interrupts = <0x0 0x1c 0x4>;
-			interrupt-parent = <0x4>;
-			tx-fifo-depth = <0x40>;
-			rx-fifo-depth = <0x40>;
-		};
-
-		can@e0009000 {
-			compatible = "xlnx,zynq-can-1.0";
-			status = "disabled";
-			clocks = <0x1 0x14 0x1 0x25>;
-			clock-names = "can_clk", "pclk";
-			reg = <0xe0009000 0x1000>;
-			interrupts = <0x0 0x33 0x4>;
-			interrupt-parent = <0x4>;
-			tx-fifo-depth = <0x40>;
-			rx-fifo-depth = <0x40>;
-		};
-
-		gpio@e000a000 {
-			compatible = "xlnx,zynq-gpio-1.0";
-			#gpio-cells = <0x2>;
-			clocks = <0x1 0x2a>;
-			gpio-controller;
-			interrupt-controller;
-			#interrupt-cells = <0x2>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x14 0x4>;
-			reg = <0xe000a000 0x1000>;
-			emio-gpio-width = <0x40>;
-			gpio-mask-high = <0x0>;
-			gpio-mask-low = <0x5600>;
-			linux,phandle = <0x6>;
-			phandle = <0x6>;
-		};
-
-		gpio-keys {
-			compatible = "gpio-keys-polled";
-			poll-interval = <0x64>;
-
-			reset-btn {
-				label = "KEY_RESTART";
-				gpios = <0x6 0x2f 0x1>;
-				linux,code = <0x198>;
-			};
-
-			ip-report-btn {
-				label = "BTN_0";
-				gpios = <0x6 0x33 0x1>;
-				linux,code = <0x100>;
-			};
-		};
-
-		leds {
-			compatible = "gpio-leds";
-
-			green {
-				label = "Green LED";
-				gpios = <0x6 0x26 0x0>;
-				linux,default-trigger = "default-on";
-			};
-
-			red {
-				label = "Red LED";
-				gpios = <0x6 0x25 0x0>;
-				linux,default-trigger = "default-on";
-			};
-
-			red-inside {
-				label = "Red LED (inside)";
-				gpios = <0x6 0xf 0x0>;
-				linux,default-trigger = "heartbeat";
-			};
-		};
-
-		i2c@e0004000 {
-			compatible = "cdns,i2c-r1p10";
-			status = "disabled";
-			clocks = <0x1 0x26>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x19 0x4>;
-			reg = <0xe0004000 0x1000>;
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
-		};
-
-		i2c@e0005000 {
-			compatible = "cdns,i2c-r1p10";
-			status = "disabled";
-			clocks = <0x1 0x27>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x30 0x4>;
-			reg = <0xe0005000 0x1000>;
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
-		};
-
-		interrupt-controller@f8f01000 {
-			compatible = "arm,cortex-a9-gic";
-			#interrupt-cells = <0x3>;
-			interrupt-controller;
-			reg = <0xf8f01000 0x1000 0xf8f00100 0x100>;
-			num_cpus = <0x2>;
-			num_interrupts = <0x60>;
-			linux,phandle = <0x4>;
-			phandle = <0x4>;
-		};
-
-		cache-controller@f8f02000 {
-			compatible = "arm,pl310-cache";
-			reg = <0xf8f02000 0x1000>;
-			interrupts = <0x0 0x2 0x4>;
-			arm,data-latency = <0x3 0x2 0x2>;
-			arm,tag-latency = <0x2 0x2 0x2>;
-			cache-unified;
-			cache-level = <0x2>;
-		};
-
-		memory-controller@f8006000 {
-			compatible = "xlnx,zynq-ddrc-a05";
-			reg = <0xf8006000 0x1000>;
-		};
-
-		ocmc@f800c000 {
-			compatible = "xlnx,zynq-ocmc-1.0";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x3 0x4>;
-			reg = <0xf800c000 0x1000>;
-		};
-
-		serial@e0000000 {
+		uart0: serial@e0000000 {
 			compatible = "xlnx,xuartps", "cdns,uart-r1p8";
-			status = "disabled";
-			clocks = <0x1 0x17 0x1 0x28>;
-			clock-names = "uart_clk", "pclk";
 			reg = <0xe0000000 0x1000>;
-			interrupts = <0x0 0x1b 0x4>;
-		};
-
-		serial@e0001000 {
-			compatible = "xlnx,xuartps", "cdns,uart-r1p8";
-			status = "okay";
-			clocks = <0x1 0x18 0x1 0x29>;
+			interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 23>, <&clkc 40>;	/* uart0, uart0_aper */
 			clock-names = "uart_clk", "pclk";
-			reg = <0xe0001000 0x1000>;
-			interrupts = <0x0 0x32 0x4>;
-			device_type = "serial";
-			port-number = <0x0>;
+			status = "disabled";
 		};
 
-		spi@e0006000 {
+		/* Serial console (ttyPS0) */
+		uart1: serial@e0001000 {
+			compatible = "xlnx,xuartps", "cdns,uart-r1p8";
+			reg = <0xe0001000 0x1000>;
+			interrupts = <GIC_SPI 50 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 24>, <&clkc 41>;	/* uart1, uart1_aper */
+			clock-names = "uart_clk", "pclk";
+			device_type = "serial";
+			port-number = <0>;
+			status = "okay";
+		};
+
+		usb0: usb@e0002000 {
+			compatible = "xlnx,zynq-usb-2.20a", "chipidea,usb2";
+			reg = <0xe0002000 0x1000>;
+			interrupts = <GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 28>;			/* usb0_aper */
+			phy_type = "ulpi";
+			status = "disabled";
+		};
+
+		usb1: usb@e0003000 {
+			compatible = "xlnx,zynq-usb-2.20a", "chipidea,usb2";
+			reg = <0xe0003000 0x1000>;
+			interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 29>;			/* usb1_aper */
+			phy_type = "ulpi";
+			status = "disabled";
+		};
+
+		i2c0: i2c@e0004000 {
+			compatible = "cdns,i2c-r1p10";
+			reg = <0xe0004000 0x1000>;
+			interrupts = <GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 38>;			/* i2c0_aper */
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@e0005000 {
+			compatible = "cdns,i2c-r1p10";
+			reg = <0xe0005000 0x1000>;
+			interrupts = <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 39>;			/* i2c1_aper */
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi0: spi@e0006000 {
 			compatible = "xlnx,zynq-spi-r1p6";
 			reg = <0xe0006000 0x1000>;
-			status = "disabled";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x1a 0x4>;
-			clocks = <0x1 0x19 0x1 0x22>;
+			interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 25>, <&clkc 34>;	/* spi0, spi0_aper */
 			clock-names = "ref_clk", "pclk";
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
-		spi@e0007000 {
+		spi1: spi@e0007000 {
 			compatible = "xlnx,zynq-spi-r1p6";
 			reg = <0xe0007000 0x1000>;
-			status = "disabled";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x31 0x4>;
-			clocks = <0x1 0x1a 0x1 0x23>;
+			interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 26>, <&clkc 35>;	/* spi1, spi1_aper */
 			clock-names = "ref_clk", "pclk";
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
-		spi@e000d000 {
-			clock-names = "ref_clk", "pclk";
-			clocks = <0x1 0xa 0x1 0x2b>;
-			compatible = "xlnx,zynq-qspi-1.0";
+		can0: can@e0008000 {
+			compatible = "xlnx,zynq-can-1.0";
+			reg = <0xe0008000 0x1000>;
+			interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 19>, <&clkc 36>;	/* can0, can0_aper */
+			clock-names = "can_clk", "pclk";
+			tx-fifo-depth = <64>;
+			rx-fifo-depth = <64>;
 			status = "disabled";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x13 0x4>;
-			reg = <0xe000d000 0x1000>;
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
 		};
 
-		memory-controller@e000e000 {
-			compatible = "arm,pl353-smc-r2p1\0arm,primecell";
-			reg = <0xe000e000 0x1000>;
+		can1: can@e0009000 {
+			compatible = "xlnx,zynq-can-1.0";
+			reg = <0xe0009000 0x1000>;
+			interrupts = <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 20>, <&clkc 37>;	/* can1, can1_aper */
+			clock-names = "can_clk", "pclk";
+			tx-fifo-depth = <64>;
+			rx-fifo-depth = <64>;
+			status = "disabled";
+		};
+
+		gpio0: gpio@e000a000 {
+			compatible = "xlnx,zynq-gpio-1.0";
+			reg = <0xe000a000 0x1000>;
+			interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 42>;			/* gpio_aper */
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			emio-gpio-width = <64>;
+			gpio-mask-high = <0x0>;
+			gpio-mask-low = <0x5600>;
+		};
+
+		/* Ethernet: RGMII PHY on gem0 */
+		gem0: ethernet@e000b000 {
+			compatible = "cdns,zynq-gem", "cdns,gem";
+			reg = <0xe000b000 0x1000>;
+			interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 30>, <&clkc 30>, <&clkc 13>;	/* gem0_aper x2, gem0 */
+			clock-names = "pclk", "hclk", "tx_clk";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			phy-mode = "rgmii-id";
+			phy-handle = <&ethernet_phy>;
+			xlnx,ptp-enet-clock = <111111115>;
 			status = "okay";
-			clock-names = "memclk\0apb_pclk";
-			clocks = <0x01 0x0b 0x01 0x2c>;
-			ranges = <0x00 0x00 0xe1000000 0x1000000 0x01 0x00 0xe2000000 0x2000000 0x02 0x00 0xe4000000 0x2000000>;
-			#address-cells = <0x02>;
-			#size-cells = <0x01>;
-			interrupt-parent = <0x04>;
-			interrupts = <0x00 0x12 0x04>;
 
-			nand-controller@0,0 {
+			/*
+			 * The PHY is at MDIO address 1 (ID 0x03625e62). Without
+			 * this node macb scans the whole MDIO bus, which holds
+			 * up the boot for about 40 seconds.
+			 */
+			ethernet_phy: ethernet-phy@1 {
+				reg = <1>;
+			};
+		};
+
+		gem1: ethernet@e000c000 {
+			compatible = "cdns,zynq-gem", "cdns,gem";
+			reg = <0xe000c000 0x1000>;
+			interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 31>, <&clkc 31>, <&clkc 14>;	/* gem1_aper x2, gem1 */
+			clock-names = "pclk", "hclk", "tx_clk";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		qspi: spi@e000d000 {
+			compatible = "xlnx,zynq-qspi-1.0";
+			reg = <0xe000d000 0x1000>;
+			interrupts = <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 10>, <&clkc 43>;	/* lqspi, lqspi_aper */
+			clock-names = "ref_clk", "pclk";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* Static memory controller with the NAND flash */
+		smcc: memory-controller@e000e000 {
+			compatible = "arm,pl353-smc-r2p1", "arm,primecell";
+			reg = <0xe000e000 0x1000>;
+			interrupts = <GIC_SPI 18 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 11>, <&clkc 44>;	/* smc, smc_aper */
+			clock-names = "memclk", "apb_pclk";
+			#address-cells = <2>;
+			#size-cells = <1>;
+			ranges = <0x0 0x0 0xe1000000 0x1000000>,	/* NAND */
+				 <0x1 0x0 0xe2000000 0x2000000>,	/* NOR */
+				 <0x2 0x0 0xe4000000 0x2000000>;	/* SRAM */
+			status = "okay";
+
+			nfc0: nand-controller@0,0 {
 				compatible = "arm,pl353-nand-r2p1";
-				reg = <0x00 0x00 0x1000000>;
+				reg = <0x0 0x0 0x1000000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
 				status = "okay";
-				#address-cells = <0x01>;
-				#size-cells = <0x00>;
 
+				/* Micron MT29F2G08ABAEAWP: 256 MiB, 128 KiB blocks */
 				nand@0 {
-					reg = <0x00>;
-					arm,nand-cycle-t0 = <0x02>;
-					arm,nand-cycle-t1 = <0x02>;
-					arm,nand-cycle-t2 = <0x00>;
-					arm,nand-cycle-t3 = <0x01>;
-					arm,nand-cycle-t4 = <0x01>;
-					arm,nand-cycle-t5 = <0x01>;
-					arm,nand-cycle-t6 = <0x02>;
-					nand-bus-width = <0x08>;
-					status = "okay";
-					
+					reg = <0>;
+					arm,nand-cycle-t0 = <2>;
+					arm,nand-cycle-t1 = <2>;
+					arm,nand-cycle-t2 = <0>;
+					arm,nand-cycle-t3 = <1>;
+					arm,nand-cycle-t4 = <1>;
+					arm,nand-cycle-t5 = <1>;
+					arm,nand-cycle-t6 = <2>;
+					nand-bus-width = <8>;
 					nand-ecc-mode = "on-die";
 					nand-on-flash-bbt;
+					status = "okay";
 
-					/* УЗЕЛ ОПИСАНИЯ РАЗДЕЛОВ */
+					/*
+					 * NAND layout of the U-Boot from alpine_linux_manual
+					 * (SPL loads u-boot.img from 0x100000, environment at
+					 * 0x300000, boot script at 0x380000); nand_install and
+					 * boot-nand.scr use the same offsets.
+					 */
 					partitions {
 						compatible = "fixed-partitions";
 						#address-cells = <1>;
 						#size-cells = <1>;
 
-					/* 0) boot: 512 KiB (0x80000) */
-					partition@0 {
-					label = "boot";
-					reg = <0x00000000 0x00080000>;
-					};
-					/* 1) uboot: 2560 KiB (0x280000) */
-					partition@80000 {
-					label = "uboot";
-					reg = <0x00080000 0x00280000>;
-					};
-					/* 2) fpga: 4 MiB (0x400000) */
-					partition@300000 {
-					label = "fpga";
-					reg = <0x00300000 0x00400000>;
-					};
-					/* 3) uboot_env: 512 KiB (0x80000) */
-					partition@700000 {
-					label = "uboot_env";
-					reg = <0x00700000 0x00080000>;
-					};
-					/* 4) kernel: 10 MiB (0xA00000) */
-					partition@780000 {
-					label = "kernel";
-					reg = <0x00780000 0x00A00000>;
-					};
-					/* 5) rootfs: всё оставшееся пространство */
-					partition@1180000 {
-					label = "rootfs";
-					reg = <0x01180000 0x0EE80000>; /* size = 0xEE80000 (238.5 MiB) */
-					};
+						partition@0 {
+							label = "boot";		/* BOOT.BIN (SPL) */
+							reg = <0x00000000 0x00100000>;
+						};
+
+						partition@100000 {
+							label = "u-boot";	/* u-boot.img */
+							reg = <0x00100000 0x00200000>;
+						};
+
+						partition@300000 {
+							label = "env";		/* U-Boot environment */
+							reg = <0x00300000 0x00080000>;
+						};
+
+						partition@380000 {
+							label = "script";	/* boot-nand.scr */
+							reg = <0x00380000 0x00080000>;
+						};
+
+						partition@400000 {
+							label = "fpga";		/* fpga.img (bitstream) */
+							reg = <0x00400000 0x00280000>;
+						};
+
+						partition@680000 {
+							label = "kernel";	/* fit.itb */
+							reg = <0x00680000 0x01000000>;
+						};
+
+						partition@1680000 {
+							label = "rootfs";	/* UBI, volume "rootfs" */
+							reg = <0x01680000 0x0e980000>;
+						};
 					};
 				};
 			};
 
-			flash@1,0 {
-				status = "disabled";
+			nor0: flash@1,0 {
 				compatible = "cfi-flash";
-				reg = <0x01 0x00 0x2000000>;
+				reg = <0x1 0x0 0x2000000>;
+				status = "disabled";
 			};
 		};
 
-		ethernet@e000b000 {
-			compatible = "cdns,zynq-gem", "cdns,gem";
-			reg = <0xe000b000 0x1000>;
-			status = "okay";
-			interrupts = <0x0 0x16 0x4>;
-			clocks = <0x1 0x1e 0x1 0x1e 0x1 0xd>;
-			clock-names = "pclk", "hclk", "tx_clk";
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
-			phy-mode = "rgmii-id";
-			xlnx,ptp-enet-clock = <0x69f6bcb>;
-		};
-
-		ethernet@e000c000 {
-			compatible = "cdns,zynq-gem", "cdns,gem";
-			reg = <0xe000c000 0x1000>;
-			status = "disabled";
-			interrupts = <0x0 0x2d 0x4>;
-			clocks = <0x1 0x1f 0x1 0x1f 0x1 0xe>;
-			clock-names = "pclk", "hclk", "tx_clk";
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
-		};
-
-		sdhci@e0100000 {
+		/* SD card slot */
+		sdhci0: mmc@e0100000 {
 			compatible = "arasan,sdhci-8.9a";
-			status = "okay";
-			clock-names = "clk_xin", "clk_ahb";
-			clocks = <0x1 0x15 0x1 0x20>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x18 0x4>;
 			reg = <0xe0100000 0x1000>;
-			xlnx,has-cd = <0x1>;
-			xlnx,has-power = <0x0>;
-			xlnx,has-wp = <0x0>;
-		};
-
-		sdhci@e0101000 {
-			compatible = "arasan,sdhci-8.9a";
-			status = "disabled";
+			interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 21>, <&clkc 32>;	/* sdio0, sdio0_aper */
 			clock-names = "clk_xin", "clk_ahb";
-			clocks = <0x1 0x16 0x1 0x21>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x2f 0x4>;
-			reg = <0xe0101000 0x1000>;
+			xlnx,has-cd = <1>;
+			xlnx,has-power = <0>;
+			xlnx,has-wp = <0>;
+			disable-wp;		/* no write-protect switch: the card is writable */
+			status = "okay";
 		};
 
-		slcr@f8000000 {
-			#address-cells = <0x1>;
-			#size-cells = <0x1>;
+		sdhci1: mmc@e0101000 {
+			compatible = "arasan,sdhci-8.9a";
+			reg = <0xe0101000 0x1000>;
+			interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 22>, <&clkc 33>;	/* sdio1, sdio1_aper */
+			clock-names = "clk_xin", "clk_ahb";
+			status = "disabled";
+		};
+
+		slcr: slcr@f8000000 {
 			compatible = "xlnx,zynq-slcr", "syscon", "simple-mfd";
 			reg = <0xf8000000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
 			ranges;
-			linux,phandle = <0x5>;
-			phandle = <0x5>;
 
-			clkc@100 {
-				#clock-cells = <0x1>;
+			clkc: clkc@100 {
 				compatible = "xlnx,ps7-clkc";
-				fclk-enable = <0x2>;
-				clock-output-names = "armpll", "ddrpll", "iopll", "cpu_6or4x", "cpu_3or2x", "cpu_2x", "cpu_1x", "ddr2x", "ddr3x", "dci", "lqspi", "smc", "pcap", "gem0", "gem1", "fclk0", "fclk1", "fclk2", "fclk3", "can0", "can1", "sdio0", "sdio1", "uart0", "uart1", "spi0", "spi1", "dma", "usb0_aper", "usb1_aper", "gem0_aper", "gem1_aper", "sdio0_aper", "sdio1_aper", "spi0_aper", "spi1_aper", "can0_aper", "can1_aper", "i2c0_aper", "i2c1_aper", "uart0_aper", "uart1_aper", "gpio_aper", "lqspi_aper", "smc_aper", "swdt", "dbg_trc", "dbg_apb";
 				reg = <0x100 0x100>;
-				ps-clk-frequency = <0x1fca055>;
-				linux,phandle = <0x1>;
-				phandle = <0x1>;
+				#clock-cells = <1>;
+				/*
+				 * Keep FCLK0..3 running: they clock the PL design,
+				 * which no Linux driver claims, and "clk: Disabling
+				 * unused clocks" would stop the bitstream otherwise.
+				 */
+				fclk-enable = <0xf>;
+				ps-clk-frequency = <33333333>;
+				clock-output-names = "armpll", "ddrpll", "iopll",
+						     "cpu_6or4x", "cpu_3or2x", "cpu_2x",
+						     "cpu_1x", "ddr2x", "ddr3x", "dci",
+						     "lqspi", "smc", "pcap", "gem0", "gem1",
+						     "fclk0", "fclk1", "fclk2", "fclk3",
+						     "can0", "can1", "sdio0", "sdio1",
+						     "uart0", "uart1", "spi0", "spi1", "dma",
+						     "usb0_aper", "usb1_aper", "gem0_aper",
+						     "gem1_aper", "sdio0_aper", "sdio1_aper",
+						     "spi0_aper", "spi1_aper", "can0_aper",
+						     "can1_aper", "i2c0_aper", "i2c1_aper",
+						     "uart0_aper", "uart1_aper", "gpio_aper",
+						     "lqspi_aper", "smc_aper", "swdt",
+						     "dbg_trc", "dbg_apb";
 			};
 
-			rstc@200 {
+			rstc: rstc@200 {
 				compatible = "xlnx,zynq-reset";
 				reg = <0x200 0x48>;
-				#reset-cells = <0x1>;
-				syscon = <0x5>;
+				#reset-cells = <1>;
+				syscon = <&slcr>;
 			};
 
-			pinctrl@700 {
+			pinctrl0: pinctrl@700 {
 				compatible = "xlnx,pinctrl-zynq";
 				reg = <0x700 0x200>;
-				syscon = <0x5>;
+				syscon = <&slcr>;
 			};
 		};
 
-		dmac@f8003000 {
+		ttc0: timer@f8001000 {
+			compatible = "cdns,ttc";
+			reg = <0xf8001000 0x1000>;
+			interrupts = <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 11 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 6>;			/* cpu_1x */
+		};
+
+		ttc1: timer@f8002000 {
+			compatible = "cdns,ttc";
+			reg = <0xf8002000 0x1000>;
+			interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 6>;			/* cpu_1x */
+		};
+
+		dmac_s: dma-controller@f8003000 {
 			compatible = "arm,pl330", "arm,primecell";
 			reg = <0xf8003000 0x1000>;
-			interrupt-parent = <0x4>;
-			interrupt-names = "abort", "dma0", "dma1", "dma2", "dma3", "dma4", "dma5", "dma6", "dma7";
-			interrupts = <0x0 0xd 0x4 0x0 0xe 0x4 0x0 0xf 0x4 0x0 0x10 0x4 0x0 0x11 0x4 0x0 0x28 0x4 0x0 0x29 0x4 0x0 0x2a 0x4 0x0 0x2b 0x4>;
-			#dma-cells = <0x1>;
-			#dma-channels = <0x8>;
-			#dma-requests = <0x4>;
-			clocks = <0x1 0x1b>;
+			interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 15 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 17 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "abort", "dma0", "dma1", "dma2", "dma3",
+					  "dma4", "dma5", "dma6", "dma7";
+			clocks = <&clkc 27>;			/* dma */
 			clock-names = "apb_pclk";
+			#dma-cells = <1>;
+			#dma-channels = <8>;
+			#dma-requests = <4>;
 		};
 
-		devcfg@f8007000 {
+		watchdog0: watchdog@f8005000 {
+			compatible = "cdns,wdt-r1p2";
+			reg = <0xf8005000 0x1000>;
+			interrupts = <GIC_SPI 9 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clkc 45>;			/* swdt */
+			timeout-sec = <10>;
+		};
+
+		ddrc: memory-controller@f8006000 {
+			compatible = "xlnx,zynq-ddrc-a05";
+			reg = <0xf8006000 0x1000>;
+		};
+
+		/* FPGA manager: loads the PL bitstream */
+		devcfg: devcfg@f8007000 {
 			compatible = "xlnx,zynq-devcfg-1.0";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x8 0x4>;
 			reg = <0xf8007000 0x100>;
-			clocks = <0x1 0xc 0x1 0xf 0x1 0x10 0x1 0x11 0x1 0x12>;
+			interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 12>, <&clkc 15>, <&clkc 16>,
+				 <&clkc 17>, <&clkc 18>;	/* pcap, fclk0..3 */
 			clock-names = "ref_clk", "fclk0", "fclk1", "fclk2", "fclk3";
-			syscon = <0x5>;
-			linux,phandle = <0x3>;
-			phandle = <0x3>;
+			syscon = <&slcr>;
 		};
 
-		efuse@f800d000 {
+		adc: adc@f8007100 {
+			compatible = "xlnx,zynq-xadc-1.00.a";
+			reg = <0xf8007100 0x20>;
+			interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 12>;			/* pcap */
+		};
+
+		ocmc: memory-controller@f800c000 {
+			compatible = "xlnx,zynq-ocmc-1.0";
+			reg = <0xf800c000 0x1000>;
+			interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		efuse: efuse@f800d000 {
 			compatible = "xlnx,zynq-efuse";
 			reg = <0xf800d000 0x20>;
 		};
 
-		timer@f8f00200 {
+		global_timer: timer@f8f00200 {
 			compatible = "arm,cortex-a9-global-timer";
 			reg = <0xf8f00200 0x20>;
-			interrupts = <0x1 0xb 0x301>;
-			interrupt-parent = <0x4>;
-			clocks = <0x1 0x4>;
+			interrupts = <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
+			clocks = <&clkc 4>;			/* cpu_3or2x */
 		};
 
-		timer@f8001000 {
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0xa 0x4 0x0 0xb 0x4 0x0 0xc 0x4>;
-			compatible = "cdns,ttc";
-			clocks = <0x1 0x6>;
-			reg = <0xf8001000 0x1000>;
-		};
-
-		timer@f8002000 {
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x25 0x4 0x0 0x26 0x4 0x0 0x27 0x4>;
-			compatible = "cdns,ttc";
-			clocks = <0x1 0x6>;
-			reg = <0xf8002000 0x1000>;
-		};
-
-		timer@f8f00600 {
-			interrupt-parent = <0x4>;
-			interrupts = <0x1 0xd 0x301>;
+		scutimer: timer@f8f00600 {
 			compatible = "arm,cortex-a9-twd-timer";
 			reg = <0xf8f00600 0x20>;
-			clocks = <0x1 0x4>;
+			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
+			clocks = <&clkc 4>;			/* cpu_3or2x */
 		};
 
-		usb@e0002000 {
-			compatible = "xlnx,zynq-usb-2.20a", "chipidea,usb2";
-			status = "disabled";
-			clocks = <0x1 0x1c>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x15 0x4>;
-			reg = <0xe0002000 0x1000>;
-			phy_type = "ulpi";
+		intc: interrupt-controller@f8f01000 {
+			compatible = "arm,cortex-a9-gic";
+			reg = <0xf8f01000 0x1000>, <0xf8f00100 0x100>;
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			num_cpus = <2>;
+			num_interrupts = <96>;
 		};
 
-		usb@e0003000 {
-			compatible = "xlnx,zynq-usb-2.20a", "chipidea,usb2";
-			status = "disabled";
-			clocks = <0x1 0x1d>;
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x2c 0x4>;
-			reg = <0xe0003000 0x1000>;
-			phy_type = "ulpi";
-		};
-
-		watchdog@f8005000 {
-			clocks = <0x1 0x2d>;
-			compatible = "cdns,wdt-r1p2";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x9 0x1>;
-			reg = <0xf8005000 0x1000>;
-			timeout-sec = <0xa>;
+		L2: cache-controller@f8f02000 {
+			compatible = "arm,pl310-cache";
+			reg = <0xf8f02000 0x1000>;
+			interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
+			arm,data-latency = <3 2 2>;
+			arm,tag-latency = <2 2 2>;
+			cache-unified;
+			cache-level = <2>;
 		};
 	};
 
-	amba_pl {
-		#address-cells = <0x1>;
-		#size-cells = <0x1>;
+	/*
+	 * Programmable logic (PL): blocks of the Bitmain bitstream. The hash
+	 * chain, fan and glitch monitor blocks are handed to user space
+	 * through UIO; their interrupts come from the PL (IRQ_F2P) and go to
+	 * the GIC.
+	 */
+	amba_pl: amba_pl {
 		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		interrupt-parent = <&intc>;
 		ranges;
 
-		gpio@41200000 {
-			#gpio-cells = <0x2>;
+		axi_gpio_0: gpio@41200000 {
 			compatible = "xlnx,xps-gpio-1.00.a";
-			gpio-controller;
 			reg = <0x41200000 0x10000>;
+			gpio-controller;
+			#gpio-cells = <2>;
 			xlnx,all-inputs = <0x1>;
 			xlnx,all-inputs-2 = <0x0>;
 			xlnx,all-outputs = <0x0>;
 			xlnx,all-outputs-2 = <0x0>;
 			xlnx,dout-default = <0x0>;
 			xlnx,dout-default-2 = <0x0>;
-			xlnx,gpio-width = <0x9>;
-			xlnx,gpio2-width = <0x20>;
+			xlnx,gpio-width = <9>;
+			xlnx,gpio2-width = <32>;
 			xlnx,interrupt-present = <0x0>;
 			xlnx,is-dual = <0x0>;
 			xlnx,tri-default = <0xffffffff>;
 			xlnx,tri-default-2 = <0xffffffff>;
 		};
 
-		gpio@41210000 {
-			#gpio-cells = <0x2>;
+		axi_gpio_1: gpio@41210000 {
 			compatible = "xlnx,xps-gpio-1.00.a";
-			gpio-controller;
 			reg = <0x41210000 0x10000>;
+			gpio-controller;
+			#gpio-cells = <2>;
 			xlnx,all-inputs = <0x0>;
 			xlnx,all-inputs-2 = <0x0>;
 			xlnx,all-outputs = <0x1>;
 			xlnx,all-outputs-2 = <0x0>;
 			xlnx,dout-default = <0x0>;
 			xlnx,dout-default-2 = <0x0>;
-			xlnx,gpio-width = <0xd>;
-			xlnx,gpio2-width = <0x20>;
+			xlnx,gpio-width = <13>;
+			xlnx,gpio2-width = <32>;
 			xlnx,interrupt-present = <0x0>;
 			xlnx,is-dual = <0x0>;
 			xlnx,tri-default = <0xffffffff>;
 			xlnx,tri-default-2 = <0xffffffff>;
 		};
 
-		i2c@41600000 {
-			#address-cells = <0x1>;
-			#size-cells = <0x0>;
-			clock-names = "ref_clk";
-			clocks = <0x1 0xf>;
+		axi_iic_0: i2c@41600000 {
 			compatible = "xlnx,xps-iic-2.00.a";
-			interrupt-parent = <0x4>;
-			interrupts = <0x0 0x1d 0x4>;
 			reg = <0x41600000 0x10000>;
+			interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 15>;			/* fclk0 */
+			clock-names = "ref_clk";
+			#address-cells = <1>;
+			#size-cells = <0>;
 		};
 
-		fan-control {
+		fan-control@42800000 {
 			compatible = "generic-uio";
 			reg = <0x42800000 0x1000>;
 		};
 
-		chain6-common {
+		/* Hash chain 6 */
+		chain6-common@43c00000 {
 			compatible = "generic-uio";
 			reg = <0x43c00000 0x1000>;
 		};
 
-		chain6-cmd-rx {
+		chain6-cmd-rx@43c01000 {
 			compatible = "generic-uio";
 			reg = <0x43c01000 0x1000>;
-			interrupts = <0x0 0x20 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain6-work-rx {
+		chain6-work-rx@43c02000 {
 			compatible = "generic-uio";
 			reg = <0x43c02000 0x1000>;
-			interrupts = <0x0 0x1f 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain6-work-tx {
+		chain6-work-tx@43c03000 {
 			compatible = "generic-uio";
 			reg = <0x43c03000 0x1000>;
-			interrupts = <0x0 0x1e 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 30 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain7-common {
+		/* Hash chain 7 */
+		chain7-common@43c10000 {
 			compatible = "generic-uio";
 			reg = <0x43c10000 0x1000>;
 		};
 
-		chain7-cmd-rx {
+		chain7-cmd-rx@43c11000 {
 			compatible = "generic-uio";
 			reg = <0x43c11000 0x1000>;
-			interrupts = <0x0 0x23 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain7-work-rx {
+		chain7-work-rx@43c12000 {
 			compatible = "generic-uio";
 			reg = <0x43c12000 0x1000>;
-			interrupts = <0x0 0x22 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain7-work-tx {
+		chain7-work-tx@43c13000 {
 			compatible = "generic-uio";
 			reg = <0x43c13000 0x1000>;
-			interrupts = <0x0 0x21 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain8-common {
+		/* Hash chain 8 */
+		chain8-common@43c20000 {
 			compatible = "generic-uio";
 			reg = <0x43c20000 0x1000>;
 		};
 
-		chain8-cmd-rx {
+		chain8-cmd-rx@43c21000 {
 			compatible = "generic-uio";
 			reg = <0x43c21000 0x1000>;
-			interrupts = <0x0 0x35 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 53 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain8-work-rx {
+		chain8-work-rx@43c22000 {
 			compatible = "generic-uio";
 			reg = <0x43c22000 0x1000>;
-			interrupts = <0x0 0x34 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		chain8-work-tx {
+		chain8-work-tx@43c23000 {
 			compatible = "generic-uio";
 			reg = <0x43c23000 0x1000>;
-			interrupts = <0x0 0x24 0x4>;
-			interrupt-parent = <0x3>;
+			interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		miner-glitch-monitor {
+		miner-glitch-monitor@43d00000 {
 			compatible = "generic-uio";
 			reg = <0x43d00000 0x1000>;
 		};
-	};
-
-	chosen {
-		bootargs = "earlycon";
-		stdout-path = "serial9:115200n8";
-	};
-
-	aliases {
-		ethernet0 = "/amba/ethernet@e000b000";
-		serial0 = "/amba/serial@e0001000";
-		serial1 = "/amba_pl/serial@43c70000";
-	};
-
-	memory {
-		device_type = "memory";
-		reg = <0x0 0x40000000>;
 	};
 };

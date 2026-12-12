@@ -2,36 +2,19 @@
 
 # Copyright (C) 2015 OpenWrt.org
 
+# Board scripts run inside $(...) in board_detect: anything printed on
+# stdout is executed as a command, so this script prints nothing.
+
 . /lib/functions/uci-defaults.sh
 
 board_config_update
 
-# Функция для поиска первого доступного Ethernet интерфейса
-find_first_eth() {
-    for i in 0 1 2 3 4 5; do
-        if [ -e "/sys/class/net/eth$i" ]; then
-            echo "eth$i"
-            return 0
-        fi
-    done
-    
-    # Если не нашли ethX, ищем другие интерфейсы
-    for iface in $(ls /sys/class/net/ | grep -v '^lo$' | grep -v '^wlan'); do
-        echo "$iface"
-        return 0
-    done
-    
-    # Если вообще ничего не нашли
-    return 1
-}
-
-# Пытаемся найти первый доступный сетевой интерфейс
-if LAN_IFACE=$(find_first_eth); then
-    echo "Найден сетевой интерфейс: $LAN_IFACE"
-    ucidef_set_interface_lan "$LAN_IFACE"
-else
-    echo "Не удалось найти доступные сетевые интерфейсы"
-fi
+# The first Ethernet interface is the LAN (the Antminer S9 has one).
+for iface in /sys/class/net/eth*; do
+	[ -e "$iface" ] || continue
+	ucidef_set_interface_lan "${iface##*/}"
+	break
+done
 
 board_config_flush
 

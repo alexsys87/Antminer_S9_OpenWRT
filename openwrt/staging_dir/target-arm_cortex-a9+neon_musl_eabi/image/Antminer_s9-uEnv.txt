@@ -1,1 +1,0 @@
-bootargs=console=ttyPS0,115200 root=/dev/mmcblk0p2 rw earlyprintk rootwait 

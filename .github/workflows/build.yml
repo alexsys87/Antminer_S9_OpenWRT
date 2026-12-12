@@ -1,0 +1,206 @@
+name: Build OpenWRT for Antminer S9
+
+on:
+  # Push a tag like v24.10.5-1 to build and publish a release
+  push:
+    tags:
+      - 'v*'
+  # Manual run: builds the image and stores it as a workflow artifact
+  workflow_dispatch:
+  # Check that the build still works when target files or config change
+  pull_request:
+    paths:
+      - 'openwrt/**'
+      - 'config/**'
+      - 'tests/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+env:
+  OPENWRT_REPO: https://github.com/openwrt/openwrt.git
+  OPENWRT_REF: v24.10.5
+  # AMD/Xilinx QEMU for the boot test (machine arm-generic-fdt-7series)
+  XILINX_QEMU_REF: xilinx_v2026.2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget \
+            dosfstools mtools
+
+      - name: Checkout this repository
+        uses: actions/checkout@v7
+        with:
+          path: s9
+
+      - name: Clone OpenWRT
+        run: git clone --depth 1 -b "$OPENWRT_REF" "$OPENWRT_REPO" openwrt
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply Antminer S9 target files and config
+        working-directory: openwrt
+        run: |
+          cp -a ../s9/openwrt/. .
+          rm -rf tmp
+          cp ../s9/config/antminer_s9.diffconfig .config
+          make defconfig
+          grep -q '^CONFIG_TARGET_zynq_generic_DEVICE_Antminer_s9=y' .config
+
+      - name: Cache downloads
+        uses: actions/cache@v6
+        with:
+          path: openwrt/dl
+          key: dl-${{ env.OPENWRT_REF }}-${{ hashFiles('s9/config/antminer_s9.diffconfig') }}
+          restore-keys: dl-${{ env.OPENWRT_REF }}-
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8 || make download -j1 V=s
+
+      - name: Build toolchain
+        working-directory: openwrt
+        run: make toolchain/install -j$(nproc) || make toolchain/install -j1 V=s
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: make -j$(nproc) || make -j1 V=s
+
+      - name: Collect images
+        run: |
+          mkdir -p out
+          cp openwrt/bin/targets/zynq/generic/*Antminer_s9* out/
+          cp openwrt/.config out/config.buildinfo
+          (cd out && sha256sum * > sha256sums)
+          ls -la out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-antminer-s9
+          path: out/*
+
+  # AMD/Xilinx's fork of QEMU: arm-generic-fdt-7series builds the Zynq-7000
+  # from the board's device tree (NAND, Ethernet, both CPUs), as QemuLauncher
+  # (https://github.com/alexsys87/QemuLauncher) uses it.
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Cache the QEMU build
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: qemu-install
+          key: xilinx-qemu-${{ env.XILINX_QEMU_REF }}-ubuntu-24.04-v2
+
+      - name: Build AMD/Xilinx QEMU
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
+            libfdt-dev libslirp-dev libgcrypt20-dev python3-venv flex bison
+          git clone --depth 1 --branch "$XILINX_QEMU_REF" https://github.com/Xilinx/qemu.git qemu-src
+          mkdir qemu-src/build && cd qemu-src/build
+          ../configure --prefix="$GITHUB_WORKSPACE/qemu-install" --target-list=aarch64-softmmu \
+            --enable-fdt=system --enable-slirp --disable-docs --disable-werror \
+            --disable-debug-info --disable-gtk --disable-sdl --disable-tools \
+            --enable-gcrypt --disable-nettle
+          make -j"$(nproc)" qemu-system-aarch64
+          make install
+
+      - name: Check the machine
+        run: |
+          # Runtime libraries: on a cache hit the build step (and its apt) is skipped
+          sudo apt-get update
+          sudo apt-get install -y libfdt1 libslirp0 libpixman-1-0 libgcrypt20 libglib2.0-0t64
+          qemu-install/bin/qemu-system-aarch64 --version
+          qemu-install/bin/qemu-system-aarch64 -machine help | grep -q '^arm-generic-fdt-7series '
+          tar -czf xilinx-qemu.tar.gz qemu-install
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xilinx-qemu
+          path: xilinx-qemu.tar.gz
+
+  # Boot the image in QEMU through U-Boot and check OpenWrt (tests/qemu)
+  qemu-test:
+    needs: [build, qemu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mtools libfdt1 libslirp0 libpixman-1-0 libgcrypt20 libglib2.0-0t64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: openwrt-antminer-s9
+          path: firmware
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: xilinx-qemu
+
+      - name: Boot test
+        run: |
+          tar -xzf xilinx-qemu.tar.gz
+          python3 tests/qemu/s9_qemu_test.py \
+            --qemu qemu-install/bin/qemu-system-aarch64 \
+            --image firmware/openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz \
+            --workdir qemu-test
+
+      - name: Upload the console log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-test-logs
+          path: |
+            qemu-test/console.log
+            qemu-test/qemu.log
+
+  release:
+    needs: qemu-test
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: openwrt-antminer-s9
+          path: out
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Re-running the job for an existing release replaces its files
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "OpenWRT $OPENWRT_REF for Antminer S9 ($GITHUB_REF_NAME)" \
+              --notes "OpenWRT $OPENWRT_REF built for Antminer S9 by GitHub Actions. Boot-tested in QEMU."
+          fi

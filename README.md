@@ -54,7 +54,8 @@ sudo apt dist-upgrade
 ```
 sudo apt install build-essential clang flex bison g++ gawk \
 gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
-python3-setuptools rsync swig unzip zlib1g-dev file wget
+python3-setuptools rsync swig unzip zlib1g-dev file wget \
+dosfstools mtools
 ```
 
 Сборка OpenWRT
@@ -114,12 +115,72 @@ make toolchain/install -j$(nproc) V=s
 make -j$(nproc) V=s
 ```
 
+Сборка в GitHub Actions
+
+Прошивку можно собрать без своей машины: workflow `.github/workflows/build.yml` собирает OpenWRT v24.10.5 с этим таргетом. Набор пакетов задаётся в `config/antminer_s9.diffconfig` (кроме таргета там включён веб-интерфейс LuCI). Чтобы сохранить свою конфигурацию из `make menuconfig`, выполните в каталоге openwrt `./scripts/diffconfig.sh > ../Antminer_S9_OpenWRT/config/antminer_s9.diffconfig` и закоммитьте файл.
+
+- Ручной запуск: вкладка Actions → «Build OpenWRT for Antminer S9» → Run workflow. Образ появится в артефактах запуска.
+- Релиз: отправьте тег, начинающийся с `v`, и образ будет выложен в GitHub Releases:
+
+```
+git tag v24.10.5-1
+git push origin v24.10.5-1
+```
+
+Сборка занимает около 45 минут.
+
+Загрузка
+
+Загрузчик — U-Boot 2026.10 с патчами платы из [alpine_linux_manual](https://github.com/alexsys87/alpine_linux_manual): SPL `BOOT.BIN` и `u-boot.img` (в репозитории они лежат в `openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/`). U-Boot ищет на FAT-разделе карты `boot.scr` (distro boot), тот загружает битстрим `system.bit` и ядро `fit.itb`. На FAT-разделе образа лежат:
+
+| Файл | Назначение |
+|---|---|
+| `BOOT.BIN`, `u-boot.img` | загрузчик (SPL и U-Boot) |
+| `boot.scr` | скрипт загрузки с SD-карты |
+| `fit.itb` | ядро (`zImage`, загружается по адресу `0x2000000`) и DTB |
+| `system.bit` | битстрим PL (необязателен: если файла нет, PL остаётся ненастроенной, загрузка идёт дальше) |
+| `boot-nand.scr`, `fpga.img` | скрипт загрузки и битстрим для NAND (их записывает `nand_install`; `fpga.img` — legacy-образ U-Boot с `system.bit` без заголовка, то есть `.bin`) |
+| `uboot.env` | окружение U-Boot (появляется при первой загрузке, в нём сохранён MAC-адрес) |
+
+Битстрим загружается так же, как в alpine_linux_manual. С SD-карты `boot.scr` проверяет, есть ли `system.bit` на FAT-разделе: если есть, загружает его (`fpga loadb`), если нет или загрузка не удалась — пишет об этом и грузит систему дальше. Заменить битстрим можно без пересборки образа: положите свой `.bit` в `/boot/system.bit`. При загрузке из NAND `boot-nand.scr` читает раздел `fpga` и загружает его командой `fpga loadmk`; если раздел стёрт, PL остаётся ненастроенной. Если при сборке нет `Antminer_s9-system.bit.gz`, в образ не попадают ни `system.bit`, ни `fpga.img`.
+
+Настройки OpenWRT хранятся в overlay (f2fs) на втором разделе карты, сразу за squashfs. Образ размечает это место маркером `0xdeadc0de`, поэтому после записи нового образа на уже использованную карту при первой загрузке overlay создаётся заново, а старые настройки стираются. Сбросить overlay на работающей системе можно так: `firstboot -y; reboot`.
+
+При загрузке с SD-карты OpenWRT монтирует этот FAT-раздел в `/tmp/boot` (ссылка `/boot`), а `fw_printenv`/`fw_setenv` работают с `uboot.env` на нём. При загрузке из NAND они работают с разделом NAND `env`.
+
+Пересобрать загрузчик (например, после изменений в alpine_linux_manual) можно в каталоге, где лежит клон этого репозитория `Antminer_S9_OpenWRT`:
+
+```
+git clone https://github.com/alexsys87/alpine_linux_manual.git
+WORKDIR=$PWD/uboot-build sh alpine_linux_manual/scripts/build-uboot-antminer-s9.sh
+cp uboot-build/out/BOOT.BIN Antminer_S9_OpenWRT/openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/Antminer_s9-BOOT.BIN
+cp uboot-build/out/u-boot.img Antminer_S9_OpenWRT/openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/Antminer_s9-u-boot.img
+```
+
+Зависимости и подробности — в начале скрипта `build-uboot-antminer-s9.sh`.
+
 Установка в nand
 
-Выполнете в консоле Antminer S9
+Загрузитесь с SD-карты и выполните в консоли Antminer S9:
 
 ```
 nand_install
 ```
+
+Скрипт показывает, что куда запишет, и ждёт `yes`. Затем он записывает в NAND загрузчик, `boot-nand.scr`, битстрим и ядро, проверяет каждую запись чтением и копирует работающую систему в UBIFS. После этого поставьте перемычку загрузки на NAND и выньте карту: если карта вставлена, загрузка идёт с неё. `nand_install --no-rootfs` обновляет только загрузчик и ядро, не трогая систему в NAND.
+
+Разметка NAND (её задают U-Boot, `zynq-s9.dts` и `nand_install`):
+
+| Раздел | Смещение | Размер | Содержимое |
+|---|---|---|---|
+| `boot` | `0x0` | 1 МиБ | `BOOT.BIN` |
+| `u-boot` | `0x100000` | 2 МиБ | `u-boot.img` |
+| `env` | `0x300000` | 512 КиБ | окружение U-Boot |
+| `script` | `0x380000` | 512 КиБ | `boot-nand.scr` |
+| `fpga` | `0x400000` | 2,5 МиБ | `fpga.img` |
+| `kernel` | `0x680000` | 16 МиБ | `fit.itb` |
+| `rootfs` | `0x1680000` | ~233,5 МиБ | UBI, том `rootfs` (UBIFS) |
+
+Эта разметка отличается от прежней. Плату, на которую OpenWRT уже ставили в NAND старыми файлами, нужно переустановить: загрузитесь с карты с новым образом и снова выполните `nand_install`.
 
 

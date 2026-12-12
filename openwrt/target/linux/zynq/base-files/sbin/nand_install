@@ -1,165 +1,184 @@
-#!/bin/ash
+#!/bin/sh
+# nand_install: install OpenWrt into the NAND of the Antminer S9 control board.
+# Run it as root on the system booted from the SD card. It writes the NAND
+# layout that U-Boot (alpine_linux_manual) and zynq-s9.dts use:
+#   boot    BOOT.BIN        (SPL)              u-boot  u-boot.img
+#   env     erased          (default env)      script  boot-nand.scr
+#   fpga    fpga.img (bitstream), or erased if the SD card has none
+#   kernel  fit.itb         (kernel + DTB)
+#   rootfs  UBI, volume "rootfs" (UBIFS): a copy of the running system
+# The boot files come from the FAT partition of the SD card (/dev/mmcblk0p1).
+# Every raw partition is read back and compared with its file.
+#
+# Usage: nand_install [-y] [--no-rootfs]
+#   -y           do not ask for confirmation
+#   --no-rootfs  write only the boot partitions (update U-Boot, the boot
+#                script and the kernel, keep the system in NAND)
+# After it finishes: set the boot jumper to NAND and remove the SD card.
 
-# NAND installation script for OpenWrt
-# Flashes system from SD card to internal NAND memory
-# Use with extreme caution - can brick your device if used incorrectly
+YES=0
+WITH_ROOTFS=1
+BOOT_DEV=/dev/mmcblk0p1
+PARTS="boot u-boot env script fpga kernel rootfs"
 
-echo "=== NAND Installation Script ==="
-echo "Starting installation process..."
+die() { echo "nand_install: $*" >&2; exit 1; }
+log() { echo "nand_install: $*"; }
 
-# Check if running as root
-if [ "$(id -u)" -ne 0 ]; then
-    echo "ERROR: This script must be run as root!"
-    exit 1
-fi
-
-# Create mount point for SD card
-echo "Creating SD card mount point..."
-if ! mkdir -p /mnt/sdcard; then
-    echo "ERROR: Failed to create /mnt/sdcard directory"
-    exit 1
-fi
-
-# Mount SD card
-echo "Mounting SD card..."
-if ! mount -t vfat -o rw,utf8,umask=000 /dev/mmcblk0p1 /mnt/sdcard 2>/dev/null; then
-    echo "ERROR: Failed to mount SD card"
-    echo "Check if:"
-    echo "1. SD card is inserted"
-    echo "2. Device /dev/mmcblk0p1 exists"
-    echo "3. SD card is formatted as FAT32"
-    exit 1
-fi
-echo "SD card mounted successfully"
-
-# Check for required files
-echo "Checking for required firmware files..."
-for file in boot.bin u-boot.img uboot_env.bin system.bit.gz fit.itb; do
-    if [ ! -f "/mnt/sdcard/$file" ]; then
-        echo "ERROR: Required file '$file' not found on SD card"
-        umount /mnt/sdcard 2>/dev/null
-        exit 1
-    fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -y) YES=1 ;;
+        --no-rootfs) WITH_ROOTFS=0 ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
 done
-echo "All required files found"
 
-# Flash bootloader and kernel images
-echo "Flashing bootloader components..."
-if ! mtd write /mnt/sdcard/boot.bin boot 2>/dev/null; then
-    echo "ERROR: Failed to write boot.bin"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
+[ "$(id -u)" = 0 ] || die "run as root"
+for cmd in flash_erase nandwrite nanddump ubiformat ubiattach ubidetach ubimkvol cmp awk; do
+    command -v "$cmd" >/dev/null || die "missing $cmd (opkg install nand-utils ubi-utils)"
+done
+[ -r /proc/mtd ] || die "no /proc/mtd: the kernel has no MTD/NAND support"
+
+# The system must not run from NAND: the rootfs partition is reformatted.
+if awk '$2 == "/" && ($3 == "ubifs" || $1 ~ /^ubi/) { found = 1 } END { exit !found }' /proc/mounts; then
+    die "the root filesystem is in NAND; boot from the SD card first"
 fi
 
-if ! mtd write /mnt/sdcard/uboot.bin uboot 2>/dev/null; then
-    echo "ERROR: Failed to write uboot.bin"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
+# --- partitions: name -> mtdN, sizes from /proc/mtd ("mtdN: size erasesize "name"")
+mtd_by_name() {
+    awk -v n="\"$1\"" '$4 == n { sub(":", "", $1); print $1 }' /proc/mtd
+}
+mtd_size() {
+    awk -v d="$1:" '$1 == d { print $2 }' /proc/mtd
+}
+for p in $PARTS; do
+    d=$(mtd_by_name "$p")
+    [ -n "$d" ] || die "no NAND partition \"$p\" in /proc/mtd (a kernel with the old NAND layout?)"
+    eval "DEV_$(echo "$p" | tr -d -)=$d"
+done
+dev_of() { eval "echo \$DEV_$(echo "$1" | tr -d -)"; }
+
+# Expected sizes (hex as in /proc/mtd) of the fixed partitions.
+check_size() {
+    s=$(mtd_size "$(dev_of "$1")")
+    [ "$s" = "$2" ] || die "partition \"$1\" ($(dev_of "$1")) is 0x$s bytes, expected 0x$2: unexpected NAND layout"
+}
+check_size boot 00100000
+check_size u-boot 00200000
+check_size env 00080000
+check_size script 00080000
+check_size fpga 00280000
+check_size kernel 01000000
+
+WORK=$(mktemp -d) || die "mktemp failed"
+BOOT_DIR=$WORK/boot
+UBI_DEV=
+cleanup() {
+    for m in "$WORK/root" "$WORK/nand" "$WORK/boot"; do
+        awk -v m="$m" '$2 == m { f = 1 } END { exit !f }' /proc/mounts && umount "$m"
+    done
+    [ -n "$UBI_DEV" ] && ubidetach -p "/dev/$(dev_of rootfs)" >/dev/null 2>&1
+    rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+# --- boot files from the FAT partition of the SD card
+# preinit (05_fw_env_config) already mounts it on /tmp/boot for fw_env: use
+# that mount point; a second vfat mount of the same device fails with EBUSY.
+MOUNTED=$(awk -v d="$BOOT_DEV" '$1 == d { print $2; exit }' /proc/mounts)
+if [ -n "$MOUNTED" ]; then
+    BOOT_DIR=$MOUNTED
+else
+    mkdir -p "$BOOT_DIR"
+    mount -t vfat -o ro "$BOOT_DEV" "$BOOT_DIR" || die "cannot mount $BOOT_DEV (the FAT partition of the SD card)"
+fi
+for f in BOOT.BIN u-boot.img boot-nand.scr fit.itb; do
+    [ -f "$BOOT_DIR/$f" ] || die "missing $f on the SD card (an image with the old boot files?)"
+done
+BITSTREAM=
+[ -f "$BOOT_DIR/fpga.img" ] && BITSTREAM=$BOOT_DIR/fpga.img
+
+fsize() { wc -c < "$1" | tr -d ' '; }
+fits() {   # file partition
+    [ "$(fsize "$1")" -le "$((0x$(mtd_size "$(dev_of "$2")")))" ] ||
+        die "$1 does not fit into the \"$2\" partition"
+}
+fits "$BOOT_DIR/BOOT.BIN" boot
+# The BootROM reads the SPL from the first NAND block only.
+[ "$(fsize "$BOOT_DIR/BOOT.BIN")" -le 131072 ] || die "BOOT.BIN is larger than one NAND block"
+fits "$BOOT_DIR/u-boot.img" u-boot
+fits "$BOOT_DIR/boot-nand.scr" script
+fits "$BOOT_DIR/fit.itb" kernel
+[ -z "$BITSTREAM" ] || fits "$BITSTREAM" fpga
+
+# --- confirmation
+echo "Install into NAND (from the SD card and the running system):"
+for p in $PARTS; do
+    case "$p" in
+        boot) what=BOOT.BIN ;; u-boot) what=u-boot.img ;; env) what="erase (default environment)" ;;
+        script) what=boot-nand.scr ;; kernel) what=fit.itb ;;
+        fpga) [ -n "$BITSTREAM" ] && what=fpga.img || what="erase (no bitstream)" ;;
+        rootfs) [ "$WITH_ROOTFS" = 1 ] && what="UBI + UBIFS, copy of /" || what="keep" ;;
+    esac
+    printf '  /dev/%-5s %-7s %s\n' "$(dev_of "$p")" "$p" "$what"
+done
+echo "Everything listed is erased first. The SD card is not changed."
+if [ "$YES" != 1 ]; then
+    printf 'Type yes to continue: '
+    read -r answer
+    [ "$answer" = yes ] || die "cancelled"
 fi
 
-if ! mtd write /mnt/sdcard/uboot_env.bin uboot_env 2>/dev/null; then
-    echo "ERROR: Failed to write uboot_env.bin"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
+write_part() {   # partition file
+    dev=/dev/$(dev_of "$1")
+    log "$1: writing $(basename "$2") to $dev"
+    flash_erase -q "$dev" 0 0 || die "$1: erase failed"
+    nandwrite -q -p "$dev" "$2" || die "$1: write failed"
+    n=$(fsize "$2")
+    # nanddump skips bad blocks like nandwrite, so this compares the file data.
+    nanddump -q -s 0 -l "$n" -f "$WORK/check.bin" "$dev" || die "$1: read-back failed"
+    head -c "$n" "$WORK/check.bin" | cmp -s - "$2" || die "$1: read-back differs from $2"
+    rm -f "$WORK/check.bin"
+    log "$1: verified ($n bytes)"
+}
+erase_part() {
+    log "$1: erasing /dev/$(dev_of "$1")"
+    flash_erase -q "/dev/$(dev_of "$1")" 0 0 || die "$1: erase failed"
+}
+
+write_part boot "$BOOT_DIR/BOOT.BIN"
+write_part u-boot "$BOOT_DIR/u-boot.img"
+erase_part env
+write_part script "$BOOT_DIR/boot-nand.scr"
+if [ -n "$BITSTREAM" ]; then write_part fpga "$BITSTREAM"; else erase_part fpga; fi
+write_part kernel "$BOOT_DIR/fit.itb"
+
+if [ "$WITH_ROOTFS" = 1 ]; then
+    dev=/dev/$(dev_of rootfs)
+    log "rootfs: formatting $dev as UBI"
+    ubidetach -p "$dev" >/dev/null 2>&1
+    ubiformat "$dev" -y -q || die "rootfs: ubiformat failed"
+    out=$(ubiattach -p "$dev") || die "ubiattach: $out"
+    UBI_DEV=$(echo "$out" | sed -n 's/^UBI device number \([0-9]*\).*/\1/p')
+    [ -n "$UBI_DEV" ] || die "ubiattach: $out"
+    ubimkvol "/dev/ubi$UBI_DEV" -N rootfs -m >/dev/null || die "rootfs: ubimkvol failed"
+    mkdir -p "$WORK/nand" "$WORK/root"
+    mount -t ubifs "ubi$UBI_DEV:rootfs" "$WORK/nand" || die "rootfs: cannot mount UBIFS"
+    # A bind mount of / shows the merged overlay root without /proc, /sys,
+    # /dev, /tmp and other mount points.
+    mount --bind / "$WORK/root" || die "rootfs: bind mount of / failed"
+    log "rootfs: copying the system (this may take several minutes)"
+    # A failure here is usually a damaged overlay of the running system
+    # (F2FS errors in dmesg): then reset it with "firstboot -y; reboot" or
+    # write the SD image again, and run nand_install once more.
+    cp -a "$WORK/root/." "$WORK/nand/" || die "rootfs: copy failed (F2FS errors in dmesg mean a damaged overlay: firstboot -y; reboot, then run nand_install again); the system in NAND is incomplete"
+    sync
+    umount "$WORK/root"
+    umount "$WORK/nand"
+    ubidetach -p "$dev" >/dev/null
+    UBI_DEV=
+    log "rootfs: done"
 fi
 
-if ! mtd write /mnt/sdcard/system.bit.gz fpga 2>/dev/null; then
-    echo "ERROR: Failed to write system.bit.gz"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-if ! mtd write /mnt/sdcard/fit.itb kernel 2>/dev/null; then
-    echo "ERROR: Failed to write fit.itb"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-echo "Bootloader and kernel flashed successfully"
-
-# Prepare UBI filesystem on NAND
-echo "Preparing UBI filesystem on /dev/mtd5..."
-if ! ubiformat /dev/mtd5 -y 2>/dev/null; then
-    echo "ERROR: Failed to format /dev/mtd5"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-if ! ubiattach /dev/ubi_ctrl -m 5 2>/dev/null; then
-    echo "ERROR: Failed to attach UBI device"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-sleep 1  # Wait for UBI initialization
-
-if ! ubimkvol /dev/ubi0 -N rootfs -m 2>/dev/null; then
-    echo "ERROR: Failed to create rootfs volume"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-# Mount UBI filesystem
-echo "Mounting UBI filesystem..."
-if ! mount -t ubifs ubi0:rootfs /mnt 2>/dev/null; then
-    echo "ERROR: Failed to mount UBI filesystem"
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-# Copy current root filesystem to NAND
-echo "Copying root filesystem to NAND..."
-if ! mkdir -p /tmp/introot /tmp/extroot; then
-    echo "ERROR: Failed to create temporary directories"
-    umount /mnt
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-if ! mount --bind / /tmp/introot 2>/dev/null; then
-    echo "ERROR: Failed to bind mount root"
-    umount /mnt
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-if ! mount /mnt /tmp/extroot 2>/dev/null; then
-    echo "ERROR: Failed to mount target filesystem"
-    umount /tmp/introot
-    umount /mnt
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-echo "Copying files (this may take several minutes)..."
-if ! tar -C /tmp/introot -cvf - . | tar -C /tmp/extroot -xf - 2>/dev/null; then
-    echo "ERROR: Failed to copy filesystem"
-    umount /tmp/extroot
-    umount /tmp/introot
-    umount /mnt
-    umount /mnt/sdcard 2>/dev/null
-    exit 1
-fi
-
-# Cleanup
-echo "Cleaning up..."
-umount /tmp/extroot 2>/dev/null
-umount /tmp/introot 2>/dev/null
-umount /mnt 2>/dev/null
-umount /mnt/sdcard 2>/dev/null
-
-# Clean up mount points
-rmdir /tmp/introot /tmp/extroot 2>/dev/null
-rmdir /mnt/sdcard 2>/dev/null
-
-echo ""
-echo "=============================================="
-echo "Installation completed successfully!"
-echo ""
-echo "Next steps:"
-echo "1. Power off the device"
-echo "2. Remove the SD card"
-echo "3. Configure the device to boot from NAND (if needed)"
-echo "4. Power on the device"
-echo ""
-echo "WARNING: Ensure SD card is removed before booting!"
-echo "=============================================="
+log "done. Set the boot jumper to NAND and remove the SD card (the SD card boots first)."
