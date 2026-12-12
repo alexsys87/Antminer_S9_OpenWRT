@@ -76,6 +76,33 @@ def check(name, command):
     return register
 
 
+# Filled in by main(): the OpenWrt release the image must be (--expect-release)
+# and the kernel series of the target (KERNEL_PATCHVER of its Makefile).
+EXPECTED = {"release": None, "kernel": None}
+TARGET_MAKEFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "..", "openwrt", "target", "linux", "zynq", "Makefile")
+
+
+def target_kernel_series():
+    with open(TARGET_MAKEFILE) as f:
+        m = re.search(r"^KERNEL_PATCHVER:=(\S+)", f.read(), re.M)
+    return m.group(1) if m else None
+
+
+@check("OpenWrt release and kernel",
+       '. /etc/openwrt_release; echo "release=$DISTRIB_RELEASE"; echo "kernel=$(uname -r)"')
+def _release(out):
+    found = dict(re.findall(r"^(release|kernel)=(\S*)", out, re.M))
+    release, kernel = found.get("release", ""), found.get("kernel", "")
+    want = EXPECTED["release"]
+    if want and release != want.lstrip("v"):
+        return f"OpenWrt {release or '?'}, expected {want.lstrip('v')}"
+    series = EXPECTED["kernel"]
+    if series and not (kernel == series or kernel.startswith(series + ".")):
+        return f"kernel {kernel or '?'}, expected {series}.x"
+    return None
+
+
 @check("device tree model", "cat /proc/device-tree/model; echo")
 def _model(out):
     if "AntMiner S9" not in out:
@@ -503,7 +530,10 @@ def main():
     ap.add_argument("--image", required=True, help="openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz")
     ap.add_argument("--workdir", default="qemu-test")
     ap.add_argument("--timeout", type=int, default=600, help="seconds for U-Boot and OpenWrt to boot")
+    ap.add_argument("--expect-release", help="OpenWrt release the image must be, e.g. v25.12.6")
     args = ap.parse_args()
+    EXPECTED["release"] = args.expect_release
+    EXPECTED["kernel"] = target_kernel_series()
 
     os.makedirs(args.workdir, exist_ok=True)
     work = os.path.abspath(args.workdir)
