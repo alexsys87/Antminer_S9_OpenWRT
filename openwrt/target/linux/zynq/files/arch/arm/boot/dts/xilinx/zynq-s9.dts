@@ -367,7 +367,7 @@
 						};
 
 						partition@400000 {
-							label = "fpga";		/* fpga.img (bitstream) */
+							label = "fpga";		/* bitstream: system.bit or .gz */
 							reg = <0x00400000 0x00280000>;
 						};
 

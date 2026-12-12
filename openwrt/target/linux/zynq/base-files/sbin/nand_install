@@ -4,7 +4,8 @@
 # layout that U-Boot (alpine_linux_manual) and zynq-s9.dts use:
 #   boot    BOOT.BIN        (SPL)              u-boot  u-boot.img
 #   env     erased          (default env)      script  boot-nand.scr
-#   fpga    fpga.img (bitstream), or erased if the SD card has none
+#   fpga    the bitstream as it is on the SD card: system.bit (Vivado),
+#           else system.bit.gz, else a legacy fpga.img; erased if none
 #   kernel  fit.itb         (kernel + DTB)
 #   rootfs  UBI, volume "rootfs" (UBIFS): a copy of the running system
 # The boot files come from the FAT partition of the SD card (/dev/mmcblk0p1).
@@ -28,7 +29,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -y) YES=1 ;;
         --no-rootfs) WITH_ROOTFS=0 ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
     shift
@@ -96,8 +97,12 @@ fi
 for f in BOOT.BIN u-boot.img boot-nand.scr fit.itb; do
     [ -f "$BOOT_DIR/$f" ] || die "missing $f on the SD card (an image with the old boot files?)"
 done
+# Same order as boot.scr: boot-nand.scr detects the format (.bit header,
+# gzip or legacy image) from the first bytes of the partition.
 BITSTREAM=
-[ -f "$BOOT_DIR/fpga.img" ] && BITSTREAM=$BOOT_DIR/fpga.img
+for f in system.bit system.bit.gz fpga.img; do
+    [ -f "$BOOT_DIR/$f" ] && { BITSTREAM=$BOOT_DIR/$f; break; }
+done
 
 fsize() { wc -c < "$1" | tr -d ' '; }
 fits() {   # file partition
@@ -118,7 +123,7 @@ for p in $PARTS; do
     case "$p" in
         boot) what=BOOT.BIN ;; u-boot) what=u-boot.img ;; env) what="erase (default environment)" ;;
         script) what=boot-nand.scr ;; kernel) what=fit.itb ;;
-        fpga) [ -n "$BITSTREAM" ] && what=fpga.img || what="erase (no bitstream)" ;;
+        fpga) [ -n "$BITSTREAM" ] && what=$(basename "$BITSTREAM") || what="erase (no bitstream)" ;;
         rootfs) [ "$WITH_ROOTFS" = 1 ] && what="UBI + UBIFS, copy of /" || what="keep" ;;
     esac
     printf '  /dev/%-5s %-7s %s\n' "$(dev_of "$p")" "$p" "$what"

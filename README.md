@@ -147,18 +147,18 @@ gunzip -c openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz | sudo dd of=/
 
 Загрузка
 
-Загрузчик — U-Boot 2026.10 с патчами платы из [alpine_linux_manual](https://github.com/alexsys87/alpine_linux_manual): SPL `BOOT.BIN` и `u-boot.img` (в репозитории они лежат в `openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/`). U-Boot ищет на FAT-разделе карты `boot.scr` (distro boot), тот загружает битстрим `system.bit` и ядро `fit.itb`. На FAT-разделе образа лежат:
+Загрузчик — U-Boot 2026.10 с патчами платы из [alpine_linux_manual](https://github.com/alexsys87/alpine_linux_manual): SPL `BOOT.BIN` и `u-boot.img` (в репозитории они лежат в `openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/`). U-Boot ищет на FAT-разделе карты `boot.scr` (distro boot), тот загружает битстрим `system.bit` (или `system.bit.gz`) и ядро `fit.itb`. На FAT-разделе образа лежат:
 
 | Файл | Назначение |
 |---|---|
 | `BOOT.BIN`, `u-boot.img` | загрузчик (SPL и U-Boot) |
 | `boot.scr` | скрипт загрузки с SD-карты |
 | `fit.itb` | ядро (`zImage`, загружается по адресу `0x2000000`) и DTB |
-| `system.bit` | битстрим PL (необязателен: если файла нет, PL остаётся ненастроенной, загрузка идёт дальше) |
-| `boot-nand.scr`, `fpga.img` | скрипт загрузки и битстрим для NAND (их записывает `nand_install`; `fpga.img` — legacy-образ U-Boot с `system.bit` без заголовка, то есть `.bin`) |
+| `system.bit` | битстрим PL, файл `.bit` прямо из Vivado (необязателен: если файла нет, PL остаётся ненастроенной, загрузка идёт дальше); вместо него можно положить сжатый `system.bit.gz` |
+| `boot-nand.scr` | скрипт загрузки из NAND (его записывает `nand_install`) |
 | `uboot.env` | окружение U-Boot (появляется при первой загрузке, в нём сохранён MAC-адрес) |
 
-Битстрим загружается так же, как в alpine_linux_manual. С SD-карты `boot.scr` проверяет, есть ли `system.bit` на FAT-разделе: если есть, загружает его (`fpga loadb`), если нет или загрузка не удалась — пишет об этом и грузит систему дальше. Заменить битстрим можно без пересборки образа: положите свой `.bit` в `/boot/system.bit`. При загрузке из NAND `boot-nand.scr` читает раздел `fpga` и загружает его командой `fpga loadmk`; если раздел стёрт, PL остаётся ненастроенной. Если при сборке нет `Antminer_s9-system.bit.gz`, в образ не попадают ни `system.bit`, ни `fpga.img`.
+Битстрим — обычный `.bit`, как его создаёт Vivado, без преобразования в `.bin` или образ U-Boot. С SD-карты `boot.scr` ищет на FAT-разделе `system.bit`, а если его нет — `system.bit.gz` (gzip того же файла; U-Boot распаковывает его командой `unzip`) и загружает командой `fpga loadb`, которая сама разбирает заголовок `.bit`. Если файла нет или загрузка не удалась, скрипт пишет об этом и грузит систему дальше. Заменить битстрим можно без пересборки образа: положите свой файл в `/boot/system.bit` (или `/boot/system.bit.gz`, тогда удалите `system.bit`: он приоритетнее). `nand_install` записывает этот же файл как есть в раздел NAND `fpga`, а `boot-nand.scr` определяет формат по первым байтам раздела: `.bit` → `fpga loadb`, gzip → `unzip` и `fpga loadb`, legacy-образ (`fpga.img` прежних версий) → `fpga loadmk`; если раздел стёрт, PL остаётся ненастроенной. Если при сборке нет `Antminer_s9-system.bit.gz`, в образ не попадает `system.bit`.
 
 Настройки OpenWRT хранятся в overlay (f2fs) на втором разделе карты, сразу за squashfs. Образ размечает это место маркером `0xdeadc0de`, поэтому после записи нового образа на уже использованную карту при первой загрузке overlay создаётся заново, а старые настройки стираются. Сбросить overlay на работающей системе можно так: `firstboot -y; reboot`.
 
@@ -170,12 +170,13 @@ gunzip -c openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz | sudo dd of=/
 
 ```
 git clone https://github.com/alexsys87/alpine_linux_manual.git
-WORKDIR=$PWD/uboot-build sh alpine_linux_manual/scripts/build-uboot-antminer-s9.sh
+WORKDIR=$PWD/uboot-build EXTRA_CONFIG=$PWD/Antminer_S9_OpenWRT/uboot/antminer-s9-openwrt.config \
+    sh alpine_linux_manual/scripts/build-uboot-antminer-s9.sh
 cp uboot-build/out/BOOT.BIN Antminer_S9_OpenWRT/openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/Antminer_s9-BOOT.BIN
 cp uboot-build/out/u-boot.img Antminer_S9_OpenWRT/openwrt/staging_dir/target-arm_cortex-a9+neon_musl_eabi/image/Antminer_s9-u-boot.img
 ```
 
-Зависимости и подробности — в начале скрипта `build-uboot-antminer-s9.sh`.
+`uboot/antminer-s9-openwrt.config` добавляет к конфигурации платы команду `unzip` (для `system.bit.gz`). Зависимости и подробности — в начале скрипта `build-uboot-antminer-s9.sh`.
 
 Установка в nand
 
@@ -195,7 +196,7 @@ nand_install
 | `u-boot` | `0x100000` | 2 МиБ | `u-boot.img` |
 | `env` | `0x300000` | 512 КиБ | окружение U-Boot |
 | `script` | `0x380000` | 512 КиБ | `boot-nand.scr` |
-| `fpga` | `0x400000` | 2,5 МиБ | `fpga.img` |
+| `fpga` | `0x400000` | 2,5 МиБ | `system.bit` или `system.bit.gz` с SD-карты (как есть) |
 | `kernel` | `0x680000` | 16 МиБ | `fit.itb` |
 | `rootfs` | `0x1680000` | ~233,5 МиБ | UBI, том `rootfs` (UBIFS) |
 

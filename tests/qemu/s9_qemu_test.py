@@ -407,20 +407,17 @@ def check_overlay_marker(path):
     return None
 
 
-def check_fpga_image(path):
-    """fpga.img must suit "fpga loadmk" of boot-nand.scr: a legacy U-Boot
-    image whose data is the raw bitstream (dummy words, then the sync word
-    0xaa995566), not the .bit file, and that fits the fpga partition."""
+def check_bitstream(path):
+    """system.bit must suit boot.scr/boot-nand.scr and nand_install: a Vivado
+    .bit file (header 00 09 0f f0 ..., "fpga loadb" parses it) whose raw data
+    starts with the sync word 0xaa995566, and that fits the fpga partition
+    (nand_install writes it there as it is)."""
     with open(path, "rb") as f:
         data = f.read()
-    if len(data) < 64 or struct.unpack_from(">I", data, 0)[0] != 0x27051956:
-        return "not a legacy U-Boot image"
-    size = struct.unpack_from(">I", data, 12)[0]
-    if 64 + size != len(data):
-        return f"image size {size} does not match the file"
-    payload = data[64:64 + size]
-    if payload[:4] != b"\xff\xff\xff\xff" or b"\xaa\x99\x55\x66" not in payload[:256]:
-        return "data is not a raw bitstream (.bin); fpga loadmk would reject it"
+    if data[:4] != b"\x00\x09\x0f\xf0":
+        return "not a Vivado .bit file (no .bit header)"
+    if b"\xaa\x99\x55\x66" not in data[:512]:
+        return "no sync word 0xaa995566 after the .bit header"
     fpga_size = next(sz for name, _, sz in NAND_LAYOUT if name == "fpga")
     if len(data) > fpga_size:
         return f"{len(data)} bytes do not fit the fpga partition (0x{fpga_size:x})"
@@ -632,17 +629,17 @@ def main():
     error = check_overlay_marker(card)
     results.append(("overlay marker after the squashfs", error is None, error))
     log(f"{'PASS' if error is None else 'FAIL'}: overlay marker after the squashfs" + (f" ({error})" if error else ""))
-    fpga_img = os.path.join(work, "fpga.img")
+    bit = os.path.join(work, "system.bit")
     try:
-        mcopy(card, offset, "fpga.img", fpga_img)
+        mcopy(card, offset, "system.bit", bit)
     except subprocess.CalledProcessError:
-        fpga_img = None
-    if fpga_img is None:
-        log("SKIP: fpga.img for NAND (no bitstream on the card)")
+        bit = None
+    if bit is None:
+        log("SKIP: system.bit for U-Boot and NAND (no bitstream on the card)")
     else:
-        error = check_fpga_image(fpga_img)
-        results.append(("fpga.img for fpga loadmk", error is None, error))
-        log(f"{'PASS' if error is None else 'FAIL'}: fpga.img for fpga loadmk" + (f" ({error})" if error else ""))
+        error = check_bitstream(bit)
+        results.append(("system.bit for fpga loadb and NAND", error is None, error))
+        log(f"{'PASS' if error is None else 'FAIL'}: system.bit for fpga loadb and NAND" + (f" ({error})" if error else ""))
     error = check_nand_layout(dtb)
     results.append(("NAND layout in the DTB", error is None, error))
     log(f"{'PASS' if error is None else 'FAIL'}: NAND layout in the DTB" + (f" ({error})" if error else ""))
