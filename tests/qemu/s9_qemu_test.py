@@ -69,9 +69,9 @@ CHECKS = []
 SKIP = "SKIP: "
 
 
-def check(name, command):
+def check(name, command, timeout=60):
     def register(func):
-        CHECKS.append((name, command, func))
+        CHECKS.append((name, command, func, timeout))
         return func
     return register
 
@@ -275,6 +275,51 @@ def _boot_stalls(out):
     if long_gaps:
         gap, a, b = max(long_gaps)
         return f"{len(long_gaps)} pause(s) of {MAX_BOOT_GAP:.0f} s or more, longest {gap:.1f} s before '{b[1][:60]}'"
+    return None
+
+
+# The board has no RTC: sysfixtime starts the clock from the newest file in
+# /etc (the build date on a new image). savetime (shutdown) and the ntp
+# hotplug script keep the synced time in /etc/savetime; the iface hotplug
+# script restarts ntpd when a default route appears.
+@check("clock keeping without RTC",
+       "ls /etc/rc.d/ | grep savetime; ls /etc/hotplug.d/ntp/20-savetime /etc/hotplug.d/iface/30-ntp-sync")
+def _clock_files(out):
+    missing = [f for f in ("K89savetime", "/etc/hotplug.d/ntp/20-savetime",
+                           "/etc/hotplug.d/iface/30-ntp-sync") if f not in out]
+    return "missing: " + ", ".join(missing) if missing else None
+
+
+# Last check: it switches lan to DHCP (QEMU user networking hands out an
+# address and a default route) and waits for ntpd to set the clock.
+NTP_SYNC_SCRIPT = (
+    "t0=$(date +%s); u0=$(cut -d. -f1 /proc/uptime); "
+    "uci set network.lan.proto=dhcp; uci commit network; service network restart; "
+    "i=0; while [ $i -lt 30 ] && ! ip -4 route | grep -q ^default; do sleep 1; i=$((i+1)); done; "
+    "ip -4 route | grep -q ^default && echo route=yes || echo route=no; "
+    "nslookup 0.openwrt.pool.ntp.org >/dev/null 2>&1 && echo dns=yes || echo dns=no; "
+    "i=0; while [ $i -lt 60 ]; do "
+    "j=$(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); "
+    "[ $j -gt 3600 ] && break; sleep 1; i=$((i+1)); done; "
+    "echo jump=$(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); "
+    "echo saved=$(( $(date +%s) - $(date -r /etc/savetime +%s 2>/dev/null || echo 0) )); "
+    "logread | grep -c ntp-sync | sed 's/^/restarts=/'"
+)
+
+
+@check("clock set by NTP once a route appears", NTP_SYNC_SCRIPT, timeout=150)
+def _ntp_sync(out):
+    v = dict(re.findall(r"^(route|dns|jump|saved|restarts)=(\S+)", out, re.M))
+    if v.get("route") != "yes":
+        return SKIP + "no default route from QEMU's DHCP"
+    if v.get("dns") != "yes":
+        return SKIP + "no DNS for the NTP pool"
+    if v.get("restarts", "0") == "0":
+        return "the iface hotplug script did not restart ntpd"
+    if int(v.get("jump", "0")) <= 3600:
+        return "the clock did not move within 60 s of the default route"
+    if int(v.get("saved", "999999")) > 120:
+        return "the synced time was not stored in /etc/savetime"
     return None
 
 
@@ -632,10 +677,10 @@ def main():
                     break
             time.sleep(5)
             con.run("true")
-            for name, command, func in CHECKS:
+            for name, command, func, timeout in CHECKS:
                 out = ""
                 try:
-                    out = con.run(command)
+                    out = con.run(command, timeout)
                     error = func(out)
                 except TimeoutError as e:
                     error = str(e)
