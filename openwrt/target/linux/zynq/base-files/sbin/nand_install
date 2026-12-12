@@ -169,7 +169,10 @@ if [ "$WITH_ROOTFS" = 1 ]; then
     # /dev, /tmp and other mount points.
     mount --bind / "$WORK/root" || die "rootfs: bind mount of / failed"
     log "rootfs: copying the system (this may take several minutes)"
-    cp -a "$WORK/root/." "$WORK/nand/" || die "rootfs: copy failed"
+    # A failure here is usually a damaged overlay of the running system
+    # (F2FS errors in dmesg): then reset it with "firstboot -y; reboot" or
+    # write the SD image again, and run nand_install once more.
+    cp -a "$WORK/root/." "$WORK/nand/" || die "rootfs: copy failed (F2FS errors in dmesg mean a damaged overlay: firstboot -y; reboot, then run nand_install again); the system in NAND is incomplete"
     sync
     umount "$WORK/root"
     umount "$WORK/nand"

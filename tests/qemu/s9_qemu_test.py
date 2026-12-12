@@ -303,6 +303,29 @@ def first_partition_offset(path):
     return start * 512
 
 
+def check_overlay_marker(path):
+    """The rootfs partition must carry 0xdeadc0de right after the squashfs
+    (its size rounded up to 64 KiB, where fstools puts the overlay), so that
+    dd of the image onto a used card makes mount_root format a fresh overlay
+    instead of mounting the old one."""
+    with open(path, "rb") as f:
+        mbr = f.read(512)
+        start = struct.unpack_from("<I", mbr, 446 + 16 + 8)[0] * 512
+        f.seek(start)
+        sb = f.read(96)
+        if sb[:4] != b"hsqs":
+            return "the second partition is not squashfs"
+        used = struct.unpack_from("<Q", sb, 40)[0]
+        mark = (used + 0xffff) & ~0xffff
+        f.seek(start + mark)
+        data = f.read(0x2000)
+    if data[:4] != b"\xde\xad\xc0\xde":
+        return f"no 0xdeadc0de at offset 0x{mark:x} of the rootfs partition"
+    if any(data[4:]):
+        return "the overlay area after the marker is not zeroed"
+    return None
+
+
 def check_fpga_image(path):
     """fpga.img must suit "fpga loadmk" of boot-nand.scr: a legacy U-Boot
     image whose data is the raw bitstream (dummy words, then the sync word
@@ -522,6 +545,9 @@ def main():
     qemu_log = open(os.path.join(work, "qemu.log"), "w")
     qemu = subprocess.Popen(cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
     results = []
+    error = check_overlay_marker(card)
+    results.append(("overlay marker after the squashfs", error is None, error))
+    log(f"{'PASS' if error is None else 'FAIL'}: overlay marker after the squashfs" + (f" ({error})" if error else ""))
     fpga_img = os.path.join(work, "fpga.img")
     try:
         mcopy(card, offset, "fpga.img", fpga_img)
