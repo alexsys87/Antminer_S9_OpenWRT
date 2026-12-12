@@ -1,7 +1,7 @@
 name: Build OpenWRT for Antminer S9
 
 on:
-  # Push a tag like v24.10.5-1 to build and publish a release
+  # Push a tag like v25.12.6-1 to build and publish a release
   push:
     tags:
       - 'v*'
@@ -20,7 +20,7 @@ permissions:
 
 env:
   OPENWRT_REPO: https://github.com/openwrt/openwrt.git
-  OPENWRT_REF: v24.10.5
+  OPENWRT_REF: v25.12.6
   # AMD/Xilinx QEMU for the boot test (machine arm-generic-fdt-7series)
   XILINX_QEMU_REF: xilinx_v2026.2
 
@@ -170,6 +170,7 @@ jobs:
           python3 tests/qemu/s9_qemu_test.py \
             --qemu qemu-install/bin/qemu-system-aarch64 \
             --image firmware/openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz \
+            --expect-release "$OPENWRT_REF" \
             --workdir qemu-test
 
       - name: Upload the console log

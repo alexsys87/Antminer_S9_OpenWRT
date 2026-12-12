@@ -1,0 +1,10 @@
+# The Antminer S9 has no RTC: until ntpd sets it, the clock runs from the time
+# sysfixtime restored at boot (on a new image, the firmware build date), and
+# HTTPS (apk, certificates) fails. ntpd started without a network backs off
+# for minutes, so restart it as soon as an interface brings a default route.
+# hotplug-call sources this file: no exit.
+if [ "$ACTION" = ifup ] && /etc/init.d/sysntpd enabled &&
+   { ip -4 route | grep -q '^default' || ip -6 route | grep -q '^default'; }; then
+	logger -t ntp-sync "$INTERFACE is up with a default route, restarting ntpd"
+	/etc/init.d/sysntpd restart
+fi

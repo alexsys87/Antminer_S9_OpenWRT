@@ -69,11 +69,48 @@ CHECKS = []
 SKIP = "SKIP: "
 
 
-def check(name, command):
+# busybox ash in OpenWrt edits at most 512 characters per line
+# (FEATURE_EDITING_MAX_LEN): a longer command never ends. A check may give a
+# list of commands; they run one after another in the same shell.
+MAX_COMMAND = 480
+
+
+def check(name, command, timeout=60):
+    commands = command if isinstance(command, list) else [command]
+    for c in commands:
+        assert len(c) <= MAX_COMMAND, f"check '{name}': command of {len(c)} characters"
+
     def register(func):
-        CHECKS.append((name, command, func))
+        CHECKS.append((name, commands, func, timeout))
         return func
     return register
+
+
+# Filled in by main(): the OpenWrt release the image must be (--expect-release)
+# and the kernel series of the target (KERNEL_PATCHVER of its Makefile).
+EXPECTED = {"release": None, "kernel": None}
+TARGET_MAKEFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "..", "openwrt", "target", "linux", "zynq", "Makefile")
+
+
+def target_kernel_series():
+    with open(TARGET_MAKEFILE) as f:
+        m = re.search(r"^KERNEL_PATCHVER:=(\S+)", f.read(), re.M)
+    return m.group(1) if m else None
+
+
+@check("OpenWrt release and kernel",
+       '. /etc/openwrt_release; echo "release=$DISTRIB_RELEASE"; echo "kernel=$(uname -r)"')
+def _release(out):
+    found = dict(re.findall(r"^(release|kernel)=(\S*)", out, re.M))
+    release, kernel = found.get("release", ""), found.get("kernel", "")
+    want = EXPECTED["release"]
+    if want and release != want.lstrip("v"):
+        return f"OpenWrt {release or '?'}, expected {want.lstrip('v')}"
+    series = EXPECTED["kernel"]
+    if series and not (kernel == series or kernel.startswith(series + ".")):
+        return f"kernel {kernel or '?'}, expected {series}.x"
+    return None
 
 
 @check("device tree model", "cat /proc/device-tree/model; echo")
@@ -248,6 +285,50 @@ def _boot_stalls(out):
     if long_gaps:
         gap, a, b = max(long_gaps)
         return f"{len(long_gaps)} pause(s) of {MAX_BOOT_GAP:.0f} s or more, longest {gap:.1f} s before '{b[1][:60]}'"
+    return None
+
+
+# The board has no RTC: sysfixtime starts the clock from the newest file in
+# /etc (the build date on a new image). savetime (shutdown) and the ntp
+# hotplug script keep the synced time in /etc/savetime; the iface hotplug
+# script restarts ntpd when a default route appears.
+@check("clock keeping without RTC",
+       "ls /etc/rc.d/ | grep savetime; ls /etc/hotplug.d/ntp/20-savetime /etc/hotplug.d/iface/30-ntp-sync")
+def _clock_files(out):
+    missing = [f for f in ("K89savetime", "/etc/hotplug.d/ntp/20-savetime",
+                           "/etc/hotplug.d/iface/30-ntp-sync") if f not in out]
+    return "missing: " + ", ".join(missing) if missing else None
+
+
+# Last check: it switches lan to DHCP (QEMU user networking hands out an
+# address and a default route) and waits for ntpd to set the clock.
+NTP_SYNC_SCRIPT = [
+    "t0=$(date +%s); u0=$(cut -d. -f1 /proc/uptime); "
+    "uci set network.lan.proto=dhcp; uci commit network; service network restart",
+    "i=0; while [ $i -lt 30 ] && ! ip -4 route | grep -q ^default; do sleep 1; i=$((i+1)); done; "
+    "ip -4 route | grep -q ^default && echo route=yes || echo route=no; "
+    "nslookup 0.openwrt.pool.ntp.org >/dev/null 2>&1 && echo dns=yes || echo dns=no",
+    # jump: how far the clock moved beyond the time that passed (uptime)
+    "jump() { echo $(( $(date +%s) - t0 - $(cut -d. -f1 /proc/uptime) + u0 )); }; "
+    "i=0; while [ $i -lt 60 ] && [ $(jump) -le 3600 ]; do sleep 1; i=$((i+1)); done; echo jump=$(jump)",
+    "echo saved=$(( $(date +%s) - $(date -r /etc/savetime +%s 2>/dev/null || echo 0) )); "
+    "logread | grep -c ntp-sync | sed 's/^/restarts=/'",
+]
+
+
+@check("clock set by NTP once a route appears", NTP_SYNC_SCRIPT, timeout=150)
+def _ntp_sync(out):
+    v = dict(re.findall(r"^(route|dns|jump|saved|restarts)=(\S+)", out, re.M))
+    if v.get("route") != "yes":
+        return SKIP + "no default route from QEMU's DHCP"
+    if v.get("dns") != "yes":
+        return SKIP + "no DNS for the NTP pool"
+    if v.get("restarts", "0") == "0":
+        return "the iface hotplug script did not restart ntpd"
+    if int(v.get("jump", "0")) <= 3600:
+        return "the clock did not move within 60 s of the default route"
+    if int(v.get("saved", "999999")) > 120:
+        return "the synced time was not stored in /etc/savetime"
     return None
 
 
@@ -503,7 +584,10 @@ def main():
     ap.add_argument("--image", required=True, help="openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz")
     ap.add_argument("--workdir", default="qemu-test")
     ap.add_argument("--timeout", type=int, default=600, help="seconds for U-Boot and OpenWrt to boot")
+    ap.add_argument("--expect-release", help="OpenWrt release the image must be, e.g. v25.12.6")
     args = ap.parse_args()
+    EXPECTED["release"] = args.expect_release
+    EXPECTED["kernel"] = target_kernel_series()
 
     os.makedirs(args.workdir, exist_ok=True)
     work = os.path.abspath(args.workdir)
@@ -602,10 +686,11 @@ def main():
                     break
             time.sleep(5)
             con.run("true")
-            for name, command, func in CHECKS:
+            for name, commands, func, timeout in CHECKS:
                 out = ""
                 try:
-                    out = con.run(command)
+                    for command in commands:
+                        out += con.run(command, timeout)
                     error = func(out)
                 except TimeoutError as e:
                     error = str(e)

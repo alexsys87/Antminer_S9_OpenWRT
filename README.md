@@ -1,5 +1,11 @@
 Сборка OpenWRT для Antminer S9
-Инструкция по сборке прошивки OpenWRT для майнера Antminer S9. Тестировалось на Ubuntu 24.04.1 LTS.
+Инструкция по сборке прошивки OpenWRT 25.12.6 (ядро Linux 6.12) для управляющей платы майнера Antminer S9 (Zynq-7010, 512 МиБ RAM, 256 МиБ NAND). Тестировалось на Ubuntu 24.04.1 LTS.
+
+Что изменилось при переходе с OpenWRT 24.10 на 25.12:
+
+- ядро Linux 6.12 вместо 6.6;
+- пакетный менеджер `apk` вместо `opkg`: пакеты ставятся командой `apk add <пакет>`, список обновляется командой `apk update`;
+- обновиться с 24.10 через `sysupgrade` с сохранением настроек нельзя: запишите новый образ на SD-карту, а если система стоит в NAND, снова выполните `nand_install` (см. раздел «Установка в nand»). Настройки 24.10 не переносятся.
 
 для WSL создайте отдельного пользователя не root
 
@@ -63,7 +69,7 @@ dosfstools mtools
 1.Клонирование репозитория OpenWRT (выполнять не под root):
 
 ```
-git clone https://github.com/openwrt/openwrt.git -b v24.10.5
+git clone https://github.com/openwrt/openwrt.git -b v25.12.6
 cd openwrt
 ```
 
@@ -82,7 +88,7 @@ make distclean
 
 4.Загрузка конфигурации для Antminer S9:
 
-Файлы таргета лежат в каталоге `openwrt/` этого репозитория. Склонируйте его рядом с исходниками OpenWRT и скопируйте файлы поверх с сохранением прав (`cp -a` сохраняет исполняемый бит у скриптов):
+Файлы таргета лежат в каталоге `openwrt/` этого репозитория. Они заменяют таргет `zynq` из исходников OpenWRT (добавляют плату Antminer S9, её DTS, загрузчик и `nand_install`). Склонируйте репозиторий рядом с исходниками OpenWRT и скопируйте файлы поверх с сохранением прав (`cp -a` сохраняет исполняемый бит у скриптов):
 
 ```
 git clone https://github.com/alexsys87/Antminer_S9_OpenWRT.git ../Antminer_S9_OpenWRT
@@ -117,17 +123,27 @@ make -j$(nproc) V=s
 
 Сборка в GitHub Actions
 
-Прошивку можно собрать без своей машины: workflow `.github/workflows/build.yml` собирает OpenWRT v24.10.5 с этим таргетом. Набор пакетов задаётся в `config/antminer_s9.diffconfig` (кроме таргета там включён веб-интерфейс LuCI). Чтобы сохранить свою конфигурацию из `make menuconfig`, выполните в каталоге openwrt `./scripts/diffconfig.sh > ../Antminer_S9_OpenWRT/config/antminer_s9.diffconfig` и закоммитьте файл.
+Прошивку можно собрать без своей машины: workflow `.github/workflows/build.yml` собирает OpenWRT v25.12.6 с этим таргетом (версия задана переменной `OPENWRT_REF` в начале workflow). Набор пакетов задаётся в `config/antminer_s9.diffconfig` (кроме таргета там включён веб-интерфейс LuCI). Чтобы сохранить свою конфигурацию из `make menuconfig`, выполните в каталоге openwrt `./scripts/diffconfig.sh > ../Antminer_S9_OpenWRT/config/antminer_s9.diffconfig` и закоммитьте файл.
 
 - Ручной запуск: вкладка Actions → «Build OpenWRT for Antminer S9» → Run workflow. Образ появится в артефактах запуска.
-- Релиз: отправьте тег, начинающийся с `v`, и образ будет выложен в GitHub Releases:
+- Релиз: отправьте тег, начинающийся с `v`, и образ будет выложен в GitHub Releases (релиз публикуется, только если образ прошёл тест загрузки в QEMU). Номер тега — версия OpenWRT и номер сборки:
 
 ```
-git tag v24.10.5-1
-git push origin v24.10.5-1
+git tag v25.12.6-1
+git push origin v25.12.6-1
 ```
 
 Сборка занимает около 45 минут.
+
+Запись на SD-карту
+
+Готовый образ — `bin/targets/zynq/generic/openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz` (в GitHub Releases — файл с тем же именем). Запишите его на карту целиком (вместо `/dev/sdX` — устройство карты, все данные на ней будут стёрты):
+
+```
+gunzip -c openwrt-zynq-generic-Antminer_s9-squashfs-sdcard.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync
+```
+
+В Windows образ можно записать программой balenaEtcher или Rufus.
 
 Загрузка
 
@@ -145,6 +161,8 @@ git push origin v24.10.5-1
 Битстрим загружается так же, как в alpine_linux_manual. С SD-карты `boot.scr` проверяет, есть ли `system.bit` на FAT-разделе: если есть, загружает его (`fpga loadb`), если нет или загрузка не удалась — пишет об этом и грузит систему дальше. Заменить битстрим можно без пересборки образа: положите свой `.bit` в `/boot/system.bit`. При загрузке из NAND `boot-nand.scr` читает раздел `fpga` и загружает его командой `fpga loadmk`; если раздел стёрт, PL остаётся ненастроенной. Если при сборке нет `Antminer_s9-system.bit.gz`, в образ не попадают ни `system.bit`, ни `fpga.img`.
 
 Настройки OpenWRT хранятся в overlay (f2fs) на втором разделе карты, сразу за squashfs. Образ размечает это место маркером `0xdeadc0de`, поэтому после записи нового образа на уже использованную карту при первой загрузке overlay создаётся заново, а старые настройки стираются. Сбросить overlay на работающей системе можно так: `firstboot -y; reboot`.
+
+Часов реального времени (RTC) на плате нет. При загрузке OpenWRT берёт время из `/etc/savetime`: в этот файл время сохраняется при выключении и после каждой синхронизации по NTP. На новом образе время до первой синхронизации — дата сборки прошивки, и HTTPS (`apk update`) не работает, пока часы не выставлены. По умолчанию плата имеет адрес `192.168.1.1` без шлюза; чтобы она вышла в интернет, задайте шлюз и DNS своей сети, например `uci set network.lan.gateway=192.168.1.254; uci add_list network.lan.dns=192.168.1.254; uci commit network; service network restart` (адреса — вашего роутера в сети `192.168.1.x`), или переключите `lan` на DHCP. Как только появляется маршрут по умолчанию, `ntpd` перезапускается и выставляет время за несколько секунд. Вручную время можно выставить командой `ntpd -n -q -p pool.ntp.org`.
 
 При загрузке с SD-карты OpenWRT монтирует этот FAT-раздел в `/tmp/boot` (ссылка `/boot`), а `fw_printenv`/`fw_setenv` работают с `uboot.env` на нём. При загрузке из NAND они работают с разделом NAND `env`.
 

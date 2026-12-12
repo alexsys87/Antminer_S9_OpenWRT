@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# The Antminer S9 has no RTC: on shutdown, store the time in the mtime of
+# /etc/savetime. sysfixtime sets the clock to it at the next boot, so the
+# clock does not fall back to the firmware build date (see also
+# /etc/hotplug.d/ntp/20-savetime).
+
+START=99
+STOP=89
+
+start() {
+	return 0
+}
+
+stop() {
+	touch /etc/savetime
+}

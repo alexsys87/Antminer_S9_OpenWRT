@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
-# Linux 6.6 arch/arm/boot/dts/xilinx/Makefile plus the Antminer S9
+# Linux 6.12 arch/arm/boot/dts/xilinx/Makefile plus the Antminer S9
 dtb-$(CONFIG_ARCH_ZYNQ) += \
 	zynq-cc108.dtb \
 	zynq-ebaz4205.dtb \

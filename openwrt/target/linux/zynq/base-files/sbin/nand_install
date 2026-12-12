@@ -36,7 +36,7 @@ done
 
 [ "$(id -u)" = 0 ] || die "run as root"
 for cmd in flash_erase nandwrite nanddump ubiformat ubiattach ubidetach ubimkvol cmp awk; do
-    command -v "$cmd" >/dev/null || die "missing $cmd (opkg install nand-utils ubi-utils)"
+    command -v "$cmd" >/dev/null || die "missing $cmd (apk add nand-utils ubi-utils)"
 done
 [ -r /proc/mtd ] || die "no /proc/mtd: the kernel has no MTD/NAND support"
 
